@@ -372,75 +372,159 @@ pub struct HostSection {
 /// mTLS. The monotonic `sequence` counter is persisted to
 /// `sequence_path` so it survives a restart (vali rejects a
 /// non-monotone sequence as a replay).
+///
+/// The schema switches: `schema_capacity` (v3) → `schema_disk` (v4) →
+/// `schema_host_health` (v5) → `schema_agent_version` (v6), each a superset
+/// of the one before, off unless set. On top of v6:
+/// - `emit_pools`: the v7 STORAGE report, which feeds vali's disk-tier
+///   routing. Off unless set: an auto-update never starts it.
+/// - `emit_host_software` (v8) and `emit_guest_firmwares` (v9): record-only
+///   data. Left out of the config, they follow `schema_agent_version` (v8)
+///   and `emit_host_software` (v9), so a v6 host gets them.
+///
+/// The wire format puts the storage keys in every v7+ body. Without
+/// `emit_pools`, the agent fills them with vali's "storage not reported"
+/// marker ([`crate::heartbeat::STORAGE_NOT_REPORTED_REVISION`]), and only
+/// once the vali it talks to has announced that it understands it (the
+/// `heartbeat-storage-not-reported` capability in a heartbeat response).
+/// Until then it emits v6, as before. Setting a switch to `true` while the
+/// one it extends is `false` is refused at load.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RawHeartbeatSection")]
 pub struct HeartbeatSection {
     /// Seconds between heartbeats. Default 60.
-    #[serde(default = "default_heartbeat_interval_secs")]
     pub interval_secs: u64,
     /// Bounded heartbeat-queue depth. On overflow the OLDEST queued
     /// heartbeat is dropped (LRU) — the newest liveness signal is the
     /// one worth keeping. Default 100.
-    #[serde(default = "default_heartbeat_max_pending")]
     pub max_pending: usize,
     /// File the monotonic `sequence` counter is persisted to. Defaults
     /// to a sibling of the identity key under `/var/lib/hippius-miner`.
-    #[serde(default = "default_heartbeat_sequence_path")]
     pub sequence_path: PathBuf,
     /// Emit the `v3` heartbeat (capacity v2): the ordinary body plus the
     /// `[host]` CPU/memory budgets and the SEV-ES ASID pool, which vali
-    /// uses as down-only clamps. Default `false` — the fleet keeps
-    /// emitting `v1` until vali (whose verifier must accept `v3` FIRST)
-    /// is live. The preflight ASID gate does NOT depend on this flag.
-    #[serde(default)]
+    /// uses as down-only clamps. Default `false`. The preflight ASID gate
+    /// does NOT depend on this flag.
     pub schema_capacity: bool,
     /// Emit the `v4` heartbeat instead: the `v3` body plus the disk
     /// declarations (`[host] cvm_disk_gb_budget` and a `statvfs` of the
     /// data + staging filesystems), which vali uses as down-only clamps on
     /// its committed-disk ledger. Requires `schema_capacity` (`v4` is a
-    /// superset of `v3`). Default `false`: vali's verifier must accept
-    /// `v4` FIRST.
-    #[serde(default)]
+    /// superset of `v3`). Default `false`.
     pub schema_disk: bool,
     /// Emit the `v5` heartbeat instead: the `v4` body plus the SEV-SNP
     /// host-health report (`snp_enabled`, `cpus_offline`,
     /// `snp_launches_since_boot`, `df_flush_failures` — see
     /// [`crate::host_health`]), which vali only alerts on. Requires
-    /// `schema_disk` (`v5` is a superset of `v4`). Default `false`: vali's
-    /// verifier must accept `v5` FIRST.
-    #[serde(default)]
+    /// `schema_disk` (`v5` is a superset of `v4`). Default
+    /// `false`.
     pub schema_host_health: bool,
     /// Emit the `v6` heartbeat instead: the `v5` body plus `agent_version`,
     /// this binary's release tag ([`crate::release::RELEASE_TAG`]), which
     /// vali only records. Requires `schema_host_health` (`v6` is a superset
-    /// of `v5`). Default `false`: this is miner → vali data, so vali's
-    /// verifier (the `ticket-validator` in the vali image) must accept `v6`
-    /// FIRST.
-    #[serde(default)]
+    /// of `v5`). Default `false`.
     pub schema_agent_version: bool,
     /// Emit the `v7` heartbeat instead: the `v6` body plus the storage
     /// report — every storage pool (`[[storage.pools]]`, or the implicit
     /// `default` one) and every declared dedicated disk
     /// (`[[storage.dedicated_disks]]`), with their state and refusal code
     /// ([`crate::storage`]). Requires `schema_agent_version` (`v7` is a
-    /// superset of `v6`). Default `false`: vali's verifier must accept `v7`
-    /// FIRST.
-    #[serde(default)]
+    /// superset of `v6`). Default `false`, always: it feeds routing.
     pub emit_pools: bool,
+    /// Emit the `v8` heartbeat instead: the `v7` body plus the host's
+    /// kernel release and OS (`/proc/sys/kernel/osrelease`,
+    /// `/etc/os-release` `PRETTY_NAME` and `VERSION_ID`), which vali only
+    /// displays, labelled self-reported. Requires `schema_agent_version`; the
+    /// storage part is the real report with `emit_pools`, else the "not
+    /// reported" marker (see the section doc). Default: follows
+    /// `schema_agent_version`.
+    pub emit_host_software: bool,
+    /// Emit the `v9` heartbeat instead: the `v8` body plus
+    /// `guest_firmwares`, the path and SHA-256 of each guest firmware file
+    /// matching `guest_firmware_globs` (at most 8,
+    /// [`crate::heartbeat::guest_firmware`]). The agent only reads these
+    /// files. vali uses the list as a non-authoritative availability hint.
+    /// Requires `emit_host_software` (`v9` is a superset of `v8`). Default:
+    /// follows `emit_host_software`. A vali whose `ticket-validator`
+    /// predates `v9` refuses the body: such a vali needs
+    /// `emit_guest_firmwares = false`.
+    pub emit_guest_firmwares: bool,
+    /// The files the `v9` heartbeat hashes and advertises: absolute paths
+    /// whose last component may hold one `*`. Default
+    /// `["/var/lib/hippius-miner/ovmf*.fd"]`; at most 8 globs.
+    pub guest_firmware_globs: Vec<String>,
+}
+
+/// `[heartbeat]` as written in the file: a schema switch is `None` when
+/// the file leaves it out. [`HeartbeatSection::from`] resolves the chain.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHeartbeatSection {
+    #[serde(default = "default_heartbeat_interval_secs")]
+    interval_secs: u64,
+    #[serde(default = "default_heartbeat_max_pending")]
+    max_pending: usize,
+    #[serde(default = "default_heartbeat_sequence_path")]
+    sequence_path: PathBuf,
+    schema_capacity: Option<bool>,
+    schema_disk: Option<bool>,
+    schema_host_health: Option<bool>,
+    schema_agent_version: Option<bool>,
+    emit_pools: Option<bool>,
+    emit_host_software: Option<bool>,
+    emit_guest_firmwares: Option<bool>,
+    #[serde(default = "default_guest_firmware_globs")]
+    guest_firmware_globs: Vec<String>,
+}
+
+impl From<RawHeartbeatSection> for HeartbeatSection {
+    fn from(raw: RawHeartbeatSection) -> Self {
+        // v3-v6 and the v7 storage report: off unless set, as before.
+        let schema_capacity = raw.schema_capacity.unwrap_or(false);
+        let schema_disk = raw.schema_disk.unwrap_or(false);
+        let schema_host_health = raw.schema_host_health.unwrap_or(false);
+        let schema_agent_version = raw.schema_agent_version.unwrap_or(false);
+        let emit_pools = raw.emit_pools.unwrap_or(false);
+        // The record-only v8/v9 parts follow v6 unless set.
+        let emit_host_software = raw.emit_host_software.unwrap_or(schema_agent_version);
+        let emit_guest_firmwares = raw.emit_guest_firmwares.unwrap_or(emit_host_software);
+        Self {
+            interval_secs: raw.interval_secs,
+            max_pending: raw.max_pending,
+            sequence_path: raw.sequence_path,
+            schema_capacity,
+            schema_disk,
+            schema_host_health,
+            schema_agent_version,
+            emit_pools,
+            emit_host_software,
+            emit_guest_firmwares,
+            guest_firmware_globs: raw.guest_firmware_globs,
+        }
+    }
+}
+
+fn default_guest_firmware_globs() -> Vec<String> {
+    vec![crate::heartbeat::guest_firmware::DEFAULT_GUEST_FIRMWARE_GLOB.to_string()]
 }
 
 impl Default for HeartbeatSection {
+    /// The section a config without `[heartbeat]` gets: the same as an
+    /// empty table.
     fn default() -> Self {
-        Self {
+        Self::from(RawHeartbeatSection {
             interval_secs: default_heartbeat_interval_secs(),
             max_pending: default_heartbeat_max_pending(),
             sequence_path: default_heartbeat_sequence_path(),
-            schema_capacity: false,
-            schema_disk: false,
-            schema_host_health: false,
-            schema_agent_version: false,
-            emit_pools: false,
-        }
+            schema_capacity: None,
+            schema_disk: None,
+            schema_host_health: None,
+            schema_agent_version: None,
+            emit_pools: None,
+            emit_host_software: None,
+            emit_guest_firmwares: None,
+            guest_firmware_globs: default_guest_firmware_globs(),
+        })
     }
 }
 
@@ -760,6 +844,29 @@ impl Config {
             return Err(MinerAgentError::ConfigInvalid(
                 "heartbeat.emit_pools-requires-schema_agent_version",
             ));
+        }
+        // `v8` extends `v6` (its storage part is the report or the marker).
+        if self.heartbeat.emit_host_software && !self.heartbeat.schema_agent_version {
+            return Err(MinerAgentError::ConfigInvalid(
+                "heartbeat.emit_host_software-requires-schema_agent_version",
+            ));
+        }
+        // …and `v9` extends `v8`.
+        if self.heartbeat.emit_guest_firmwares && !self.heartbeat.emit_host_software {
+            return Err(MinerAgentError::ConfigInvalid(
+                "heartbeat.emit_guest_firmwares-requires-emit_host_software",
+            ));
+        }
+        if self.heartbeat.guest_firmware_globs.len()
+            > crate::heartbeat::guest_firmware::MAX_GUEST_FIRMWARE_GLOBS
+        {
+            return Err(MinerAgentError::ConfigInvalid(
+                "heartbeat.guest_firmware_globs-too-many",
+            ));
+        }
+        for glob in &self.heartbeat.guest_firmware_globs {
+            crate::heartbeat::guest_firmware::FirmwareGlob::parse(glob)
+                .map_err(MinerAgentError::ConfigInvalid)?;
         }
         // `[[storage.*]]` is judged apart (`drop_invalid_storage`): a bad
         // pool declaration must never keep the agent down.
@@ -1546,7 +1653,7 @@ cvm_memory_mb_budget = 16384
     #[test]
     fn deployed_and_example_configs_keep_cvms_across_an_agent_restart() {
         // 2026-09-21: an Ansible re-render had silently dropped this key
-        // (it was only ever hand-added), so `systemctl stop` on miner-3
+        // (it was only ever hand-added), so `systemctl stop` on a miner host
         // tore down every tenant domain. The agent now defaults to true,
         // but an older binary (the updater's rollback target, a pinned
         // release) still defaults to false — so the configs keep spelling
@@ -1825,14 +1932,60 @@ cvm_memory_mb_budget = 16384
 
     #[test]
     fn schema_capacity_defaults_false_and_parses_true() {
-        // Absent table AND absent key both mean `false` — the fleet keeps
-        // emitting v1 until vali accepts v3.
+        // Absent table AND absent key both mean `false`, as before.
         assert!(!parse(VALID).unwrap().heartbeat.schema_capacity);
         assert!(!HeartbeatSection::default().schema_capacity);
         let cfg = format!("{VALID}\n[heartbeat]\ninterval_secs = 30\n");
         assert!(!parse(&cfg).unwrap().heartbeat.schema_capacity);
         let cfg = format!("{VALID}\n[heartbeat]\nschema_capacity = true\n");
         assert!(parse(&cfg).unwrap().heartbeat.schema_capacity);
+    }
+
+    /// The resolved switches, `v3` → `v9` in order.
+    fn heartbeat_chain(h: &HeartbeatSection) -> [bool; 7] {
+        [
+            h.schema_capacity,
+            h.schema_disk,
+            h.schema_host_health,
+            h.schema_agent_version,
+            h.emit_pools,
+            h.emit_host_software,
+            h.emit_guest_firmwares,
+        ]
+    }
+
+    /// The `[heartbeat]` play 02 renders today: v3-v6 set, v7-v9 left out.
+    const PLAY_V6: &str = "[heartbeat]\nschema_capacity = true\nschema_disk = true\n\
+                           schema_host_health = true\nschema_agent_version = true\n";
+
+    #[test]
+    fn the_record_only_parts_follow_v6_and_the_storage_report_never_turns_on_alone() {
+        let chain =
+            |table: &str| heartbeat_chain(&parse(&format!("{VALID}\n{table}")).unwrap().heartbeat);
+        // No table, an empty table, `Default`: nothing, as before.
+        assert_eq!(
+            heartbeat_chain(&parse(VALID).unwrap().heartbeat),
+            [false; 7]
+        );
+        assert_eq!(chain("[heartbeat]\n"), [false; 7]);
+        assert_eq!(heartbeat_chain(&HeartbeatSection::default()), [false; 7]);
+        // Standard host config: v8/v9 on (record-only), the v7 storage
+        // report OFF — it feeds routing, so an auto-update never starts it.
+        assert_eq!(chain(PLAY_V6), [true, true, true, true, false, true, true]);
+        // Pins: v8 only, or v6.
+        assert_eq!(
+            chain(&format!("{PLAY_V6}emit_guest_firmwares = false\n")),
+            [true, true, true, true, false, true, false]
+        );
+        assert_eq!(
+            chain(&format!("{PLAY_V6}emit_host_software = false\n")),
+            [true, true, true, true, false, false, false]
+        );
+        // The storage report only when asked for.
+        assert_eq!(
+            chain(&format!("{PLAY_V6}emit_pools = true\n")),
+            [true, true, true, true, true, true, true]
+        );
     }
 
     #[test]
@@ -2107,12 +2260,82 @@ state = \"draining\"
 
     #[test]
     fn emit_pools_requires_the_agent_version_heartbeat() {
-        let base = format!("{VALID}\n[heartbeat]\nemit_pools = true\n");
+        let base =
+            format!("{VALID}\n[heartbeat]\nschema_agent_version = false\nemit_pools = true\n");
         refused(&base, "heartbeat.emit_pools-requires-schema_agent_version");
         let full = format!(
             "{VALID}\n[heartbeat]\nschema_capacity = true\nschema_disk = true\n\
              schema_host_health = true\nschema_agent_version = true\nemit_pools = true\n"
         );
         assert!(parse(&full).unwrap().heartbeat.emit_pools);
+    }
+
+    #[test]
+    fn emit_host_software_follows_v6_and_needs_no_storage_report() {
+        assert!(!parse(VALID).unwrap().heartbeat.emit_host_software);
+        assert!(!HeartbeatSection::default().emit_host_software);
+        refused(
+            &format!("{VALID}\n[heartbeat]\nemit_host_software = true\n"),
+            "heartbeat.emit_host_software-requires-schema_agent_version",
+        );
+        // On v6 without the storage report: allowed (it rides on the
+        // "storage not reported" marker once vali announces it).
+        let without_pools = format!(
+            "{VALID}\n[heartbeat]\nschema_capacity = true\nschema_disk = true\n\
+             schema_host_health = true\nschema_agent_version = true\nemit_pools = false\n\
+             emit_host_software = true\n"
+        );
+        let c = parse(&without_pools).unwrap().heartbeat;
+        assert!(c.emit_host_software && !c.emit_pools);
+    }
+
+    #[test]
+    fn emit_guest_firmwares_follows_and_requires_emit_host_software() {
+        let cfg = parse(VALID).unwrap();
+        assert!(!cfg.heartbeat.emit_guest_firmwares);
+        assert_eq!(
+            cfg.heartbeat.guest_firmware_globs,
+            vec!["/var/lib/hippius-miner/ovmf*.fd".to_string()]
+        );
+        assert_eq!(
+            HeartbeatSection::default().guest_firmware_globs,
+            cfg.heartbeat.guest_firmware_globs
+        );
+        let chain = "[heartbeat]\nschema_capacity = true\nschema_disk = true\n\
+                     schema_host_health = true\nschema_agent_version = true\nemit_pools = true\n";
+        refused(
+            &format!("{VALID}\n{chain}emit_host_software = false\nemit_guest_firmwares = true\n"),
+            "heartbeat.emit_guest_firmwares-requires-emit_host_software",
+        );
+        let full = format!(
+            "{VALID}\n{chain}emit_host_software = true\nemit_guest_firmwares = true\n\
+             guest_firmware_globs = [\"/var/lib/hippius-miner/ovmf*.fd\", \"/opt/fw/OVMF.fd\"]\n"
+        );
+        let cfg = parse(&full).unwrap();
+        assert!(cfg.heartbeat.emit_guest_firmwares);
+        assert_eq!(cfg.heartbeat.guest_firmware_globs.len(), 2);
+    }
+
+    #[test]
+    fn guest_firmware_globs_are_checked() {
+        for (globs, class) in [
+            (
+                "[\"ovmf*.fd\"]",
+                "heartbeat.guest_firmware_globs-not-absolute",
+            ),
+            (
+                "[\"/var/*/ovmf.fd\"]",
+                "heartbeat.guest_firmware_globs-bad-pattern",
+            ),
+            (
+                "[\"/a\", \"/b\", \"/c\", \"/d\", \"/e\", \"/f\", \"/g\", \"/h\", \"/i\"]",
+                "heartbeat.guest_firmware_globs-too-many",
+            ),
+        ] {
+            refused(
+                &format!("{VALID}\n[heartbeat]\nguest_firmware_globs = {globs}\n"),
+                class,
+            );
+        }
     }
 }

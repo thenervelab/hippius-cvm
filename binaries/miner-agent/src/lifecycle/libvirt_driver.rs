@@ -224,6 +224,12 @@ pub trait LibvirtDriver: Send + Sync {
     // ── network DHCP reservations ([`super::dhcp_reservation`]) ─────
     // Defaults refuse: only the drivers that model a network have them.
 
+    /// Ensure `network` is defined (from `xml` if missing), autostarted,
+    /// and currently active (`virsh net-info` → `net-define` / `net-start`).
+    async fn ensure_network_active(&self, _network: &str, _xml: &str) -> Result<()> {
+        Err(MinerAgentError::LibvirtDriver("net-ensure"))
+    }
+
     /// The network's definition (`virsh net-dumpxml`).
     async fn network_xml(&self, _network: &str) -> Result<String> {
         Err(MinerAgentError::LibvirtDriver("net-dumpxml"))
@@ -370,7 +376,8 @@ async fn run_virsh(mut cmd: Command, op: &'static str) -> Result<String> {
 /// markers are matched; the stderr itself is never surfaced.
 fn classify_start_failure(stderr: &str) -> MinerAgentError {
     let cid_bound = stderr.contains("set guest cid") && stderr.contains("Address already in use");
-    let tap_taken = stderr.contains(super::qemu_config::TENANT_TAP_PREFIX)
+    let tap_taken = (stderr.contains(super::qemu_config::TENANT_TAP_PREFIX)
+        || stderr.contains(super::qemu_config::SANDBOX_TAP_PREFIX))
         && (stderr.contains("Device or resource busy") || stderr.contains("already exists"));
     if cid_bound || tap_taken {
         return MinerAgentError::VsockCid("cid-in-use");
@@ -678,6 +685,47 @@ impl LibvirtDriver for VirshDriver {
         run_virsh(cmd, "blockjob-abort").await.map(|_| ())
     }
 
+    async fn ensure_network_active(&self, network: &str, xml: &str) -> Result<()> {
+        use std::io::Write as _;
+
+        let mut info_cmd = self.virsh();
+        info_cmd.arg("net-info").arg(network);
+        let info = match run_virsh(info_cmd, "net-info").await {
+            Ok(out) => out,
+            Err(_) => {
+                let mut tmp = tempfile::NamedTempFile::new()
+                    .map_err(|_| MinerAgentError::LibvirtDriver("net-define-tmp"))?;
+                tmp.write_all(xml.as_bytes())
+                    .and_then(|()| tmp.flush())
+                    .map_err(|_| MinerAgentError::LibvirtDriver("net-define-tmp"))?;
+                let mut def_cmd = self.virsh();
+                def_cmd.arg("net-define").arg(tmp.path());
+                run_virsh(def_cmd, "net-define").await?;
+                let mut auto_cmd = self.virsh();
+                auto_cmd.arg("net-autostart").arg(network);
+                let _ = run_virsh(auto_cmd, "net-autostart").await;
+                let mut reread = self.virsh();
+                reread.arg("net-info").arg(network);
+                run_virsh(reread, "net-info").await?
+            }
+        };
+        let active = info.lines().any(|line| {
+            line.split_once(':').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("active") && v.trim().eq_ignore_ascii_case("yes")
+            })
+        });
+        if !active {
+            let mut start_cmd = self.virsh();
+            start_cmd.arg("net-start").arg(network);
+            run_virsh(start_cmd, "net-start").await?;
+        }
+        if network == super::qemu_config::SANDBOX_NETWORK_NAME {
+            let live_xml = self.network_xml(network).await?;
+            super::dhcp_reservation::verify_sandbox_network_xml(&live_xml)?;
+        }
+        Ok(())
+    }
+
     async fn network_xml(&self, network: &str) -> Result<String> {
         let mut cmd = self.virsh();
         cmd.arg("net-dumpxml").arg(network);
@@ -751,6 +799,8 @@ pub struct MockLibvirtDriver {
     domain_xml_failures: AtomicUsize,
     /// The `default` network's DHCP service.
     net: Mutex<MockNetwork>,
+    /// The dedicated `hippius-sandbox` network (`None` until defined).
+    sandbox_net: Mutex<Option<MockNetwork>>,
 }
 
 /// A [`MockLibvirtDriver`] network: its DHCP range, static hosts and
@@ -815,6 +865,7 @@ impl MockLibvirtDriver {
             late_job: Mutex::new(None),
             domain_xml_failures: AtomicUsize::new(0),
             net: Mutex::new(MockNetwork::default()),
+            sandbox_net: Mutex::new(None),
         }
     }
 
@@ -838,6 +889,7 @@ impl MockLibvirtDriver {
             late_job: Mutex::new(None),
             domain_xml_failures: AtomicUsize::new(0),
             net: Mutex::new(MockNetwork::default()),
+            sandbox_net: Mutex::new(None),
         }
     }
 
@@ -968,9 +1020,23 @@ impl MockLibvirtDriver {
         self.fail_abort.store(true, Ordering::Relaxed);
     }
 
-    /// The network's static DHCP hosts, `(mac, ip)`, in order.
+    /// The `default` network's static DHCP hosts, `(mac, ip)`, in order.
     pub fn dhcp_hosts(&self) -> Vec<(String, std::net::Ipv4Addr)> {
         self.net.lock().map(|n| n.hosts.clone()).unwrap_or_default()
+    }
+
+    /// The `hippius-sandbox` network's static DHCP hosts, `(mac, ip)`.
+    pub fn sandbox_dhcp_hosts(&self) -> Vec<(String, std::net::Ipv4Addr)> {
+        self.sandbox_net
+            .lock()
+            .ok()
+            .and_then(|n| n.as_ref().map(|m| m.hosts.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Whether `hippius-sandbox` has been defined and activated.
+    pub fn sandbox_network_active(&self) -> bool {
+        self.sandbox_net.lock().is_ok_and(|n| n.is_some())
     }
 
     /// Add a static DHCP host out-of-band (an operator's own entry).
@@ -1349,39 +1415,101 @@ impl LibvirtDriver for MockLibvirtDriver {
         Ok(())
     }
 
-    async fn network_xml(&self, network: &str) -> Result<String> {
-        let n = self.net.lock().map_err(|_| MinerAgentError::LockPoisoned)?;
-        if network != "default" {
-            return Err(MinerAgentError::LibvirtDriver("net-dumpxml"));
+    async fn ensure_network_active(&self, network: &str, xml: &str) -> Result<()> {
+        match network {
+            "default" => Ok(()),
+            super::qemu_config::SANDBOX_NETWORK_NAME => {
+                let parsed = super::dhcp_reservation::parse_network(xml)
+                    .map_err(|_| MinerAgentError::LibvirtDriver("net-define"))?;
+                let range = *parsed
+                    .ranges
+                    .first()
+                    .ok_or(MinerAgentError::LibvirtDriver("net-define"))?;
+                let mut slot = self
+                    .sandbox_net
+                    .lock()
+                    .map_err(|_| MinerAgentError::LockPoisoned)?;
+                if slot.is_none() {
+                    *slot = Some(MockNetwork {
+                        range,
+                        ..MockNetwork::default()
+                    });
+                }
+                Ok(())
+            }
+            _ => Err(MinerAgentError::LibvirtDriver("net-ensure")),
         }
-        let hosts: String = n
-            .hosts
-            .iter()
-            .map(|(mac, ip)| format!("      <host mac='{mac}' ip='{ip}'/>\n"))
-            .collect();
-        Ok(format!(
-            "<network>\n  <name>default</name>\n  \
-             <ip address='192.168.122.1' netmask='255.255.255.0'>\n    <dhcp>\n      \
-             <range start='{}' end='{}'/>\n{hosts}    </dhcp>\n  </ip>\n</network>\n",
-            n.range.0, n.range.1,
-        ))
+    }
+
+    async fn network_xml(&self, network: &str) -> Result<String> {
+        let render = |name: &str, br: &str, gw: &str, n: &MockNetwork| {
+            let hosts: String = n
+                .hosts
+                .iter()
+                .map(|(mac, ip)| format!("      <host mac='{mac}' ip='{ip}'/>\n"))
+                .collect();
+            format!(
+                "<network>\n  <name>{name}</name>\n  <forward mode='nat'/>\n  \
+                 <bridge name='{br}' stp='on' delay='0'/>\n  \
+                 <ip address='{gw}' netmask='255.255.255.0'>\n    <dhcp>\n      \
+                 <range start='{}' end='{}'/>\n{hosts}    </dhcp>\n  </ip>\n</network>\n",
+                n.range.0, n.range.1,
+            )
+        };
+        match network {
+            "default" => {
+                let n = self.net.lock().map_err(|_| MinerAgentError::LockPoisoned)?;
+                Ok(render("default", "virbr0", "192.168.122.1", &n))
+            }
+            super::qemu_config::SANDBOX_NETWORK_NAME => {
+                let slot = self
+                    .sandbox_net
+                    .lock()
+                    .map_err(|_| MinerAgentError::LockPoisoned)?;
+                let n = slot
+                    .as_ref()
+                    .ok_or(MinerAgentError::LibvirtDriver("net-dumpxml"))?;
+                Ok(render(
+                    super::qemu_config::SANDBOX_NETWORK_NAME,
+                    "virbr-sbx",
+                    "192.168.123.1",
+                    n,
+                ))
+            }
+            _ => Err(MinerAgentError::LibvirtDriver("net-dumpxml")),
+        }
     }
 
     async fn network_dhcp_leases(&self, network: &str) -> Result<String> {
-        let n = self.net.lock().map_err(|_| MinerAgentError::LockPoisoned)?;
-        if network != "default" {
-            return Err(MinerAgentError::LibvirtDriver("net-dhcp-leases"));
+        let format_leases = |n: &MockNetwork| {
+            let mut table = String::from(
+                " Expiry Time           MAC address         Protocol   IP address           \
+                 Hostname   Client ID or DUID\n---------------------------------------------\n",
+            );
+            for (mac, ip) in &n.leases {
+                table.push_str(&format!(
+                    " 2026-10-21 10:00:00   {mac}   ipv4       {ip}/24   -          01:{mac}\n"
+                ));
+            }
+            table
+        };
+        match network {
+            "default" => {
+                let n = self.net.lock().map_err(|_| MinerAgentError::LockPoisoned)?;
+                Ok(format_leases(&n))
+            }
+            super::qemu_config::SANDBOX_NETWORK_NAME => {
+                let slot = self
+                    .sandbox_net
+                    .lock()
+                    .map_err(|_| MinerAgentError::LockPoisoned)?;
+                let n = slot
+                    .as_ref()
+                    .ok_or(MinerAgentError::LibvirtDriver("net-dhcp-leases"))?;
+                Ok(format_leases(n))
+            }
+            _ => Err(MinerAgentError::LibvirtDriver("net-dhcp-leases")),
         }
-        let mut table = String::from(
-            " Expiry Time           MAC address         Protocol   IP address           \
-             Hostname   Client ID or DUID\n---------------------------------------------\n",
-        );
-        for (mac, ip) in &n.leases {
-            table.push_str(&format!(
-                " 2026-10-21 10:00:00   {mac}   ipv4       {ip}/24   -          01:{mac}\n"
-            ));
-        }
-        Ok(table)
     }
 
     async fn network_update_dhcp_host(
@@ -1391,7 +1519,6 @@ impl LibvirtDriver for MockLibvirtDriver {
         parent_index: usize,
         host_xml: &str,
     ) -> Result<()> {
-        let mut n = self.net.lock().map_err(|_| MinerAgentError::LockPoisoned)?;
         if parent_index != 0 {
             return Err(MinerAgentError::LibvirtDriver("net-update"));
         }
@@ -1400,38 +1527,60 @@ impl LibvirtDriver for MockLibvirtDriver {
             let ip = super::adopt::attr(&a, "ip")?.parse().ok()?;
             Some((mac, ip))
         });
-        let (Some((mac, ip)), false, "default") = (fields, n.fail_updates, network) else {
+        let Some((mac, ip)) = fields else {
             return Err(MinerAgentError::LibvirtDriver("net-update"));
         };
-        let refused = Err(MinerAgentError::LibvirtDriver("net-update"));
-        match op {
-            // libvirt refuses a duplicate MAC or IP.
-            DhcpHostOp::Add if n.hosts.iter().any(|(m, i)| *m == mac || *i == ip) => {
-                return refused;
+        let apply_to = |n: &mut MockNetwork| -> Result<()> {
+            if n.fail_updates {
+                return Err(MinerAgentError::LibvirtDriver("net-update"));
             }
-            DhcpHostOp::Add => {
-                if let Some(racer) = n.lease_on_next_add.take() {
-                    n.leases.push((racer, ip));
-                }
-                n.hosts.push((mac, ip));
-            }
-            DhcpHostOp::Modify => match n.hosts.iter_mut().find(|(m, _)| *m == mac) {
-                Some(entry) => entry.1 = ip,
-                None => return refused,
-            },
-            DhcpHostOp::Delete => {
-                let before = n.hosts.len();
-                n.hosts.retain(|(m, _)| *m != mac);
-                if n.hosts.len() == before {
+            let refused = Err(MinerAgentError::LibvirtDriver("net-update"));
+            match op {
+                // libvirt refuses a duplicate MAC or IP.
+                DhcpHostOp::Add if n.hosts.iter().any(|(m, i)| *m == mac || *i == ip) => {
                     return refused;
                 }
+                DhcpHostOp::Add => {
+                    if let Some(racer) = n.lease_on_next_add.take() {
+                        n.leases.push((racer, ip));
+                    }
+                    n.hosts.push((mac, ip));
+                }
+                DhcpHostOp::Modify => match n.hosts.iter_mut().find(|(m, _)| *m == mac) {
+                    Some(entry) => entry.1 = ip,
+                    None => return refused,
+                },
+                DhcpHostOp::Delete => {
+                    let before = n.hosts.len();
+                    n.hosts.retain(|(m, _)| *m != mac);
+                    if n.hosts.len() == before {
+                        return refused;
+                    }
+                }
             }
+            if std::mem::take(&mut n.fail_after_next_update) {
+                return refused;
+            }
+            n.log.push(op);
+            Ok(())
+        };
+        match network {
+            "default" => {
+                let mut n = self.net.lock().map_err(|_| MinerAgentError::LockPoisoned)?;
+                apply_to(&mut n)
+            }
+            super::qemu_config::SANDBOX_NETWORK_NAME => {
+                let mut slot = self
+                    .sandbox_net
+                    .lock()
+                    .map_err(|_| MinerAgentError::LockPoisoned)?;
+                let n = slot
+                    .as_mut()
+                    .ok_or(MinerAgentError::LibvirtDriver("net-update"))?;
+                apply_to(n)
+            }
+            _ => Err(MinerAgentError::LibvirtDriver("net-update")),
         }
-        if std::mem::take(&mut n.fail_after_next_update) {
-            return refused;
-        }
-        n.log.push(op);
-        Ok(())
     }
 }
 

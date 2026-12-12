@@ -60,9 +60,9 @@ pub use config::Config;
 pub use edge_client::{EdgeClient, EnvelopeKind};
 pub use error::{MinerAgentError, Result};
 pub use heartbeat::{
-    build_edge_mtls_client, run_builder, run_pusher, HeartbeatBuilder, HeartbeatClient,
-    HeartbeatQueue, MetricsSource, MinerHeartbeat, ProcMetricsSource, ReqwestHeartbeatClient,
-    SequenceStore, SignedMinerHeartbeat,
+    build_edge_mtls_client, run_builder, run_pusher, run_pusher_gated, HeartbeatBuilder,
+    HeartbeatClient, HeartbeatQueue, MetricsSource, MinerHeartbeat, ProcMetricsSource,
+    ReqwestHeartbeatClient, SequenceStore, SignedMinerHeartbeat,
 };
 pub use identity::MinerIdentity;
 pub use image_cache::ImageCache;

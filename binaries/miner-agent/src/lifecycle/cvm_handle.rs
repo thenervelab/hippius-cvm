@@ -42,6 +42,8 @@ pub enum DomainProfile {
     /// A tenant customer CVM — today's exact behaviour, unchanged.
     #[default]
     Tenant,
+    /// A single-use confidential sandbox CVM on `hippius-sandbox` (`virbr-sbx`).
+    Sandbox,
     /// The singleton diskless blackbox host-attestor CVM (PR-7).
     Infra,
 }
@@ -50,6 +52,11 @@ impl DomainProfile {
     /// `true` for the diskless host-attestor domain.
     pub fn is_infra(self) -> bool {
         matches!(self, DomainProfile::Infra)
+    }
+
+    /// `true` for a confidential sandbox domain (`sandbox_bridge`).
+    pub fn is_sandbox(self) -> bool {
+        matches!(self, DomainProfile::Sandbox)
     }
 }
 
@@ -253,6 +260,11 @@ impl CvmHandle {
     /// domain rather than a tenant CVM.
     pub fn is_infra(&self) -> bool {
         self.profile.is_infra()
+    }
+
+    /// `true` when this handle tracks an isolated confidential sandbox CVM.
+    pub fn is_sandbox(&self) -> bool {
+        self.profile.is_sandbox()
     }
 }
 

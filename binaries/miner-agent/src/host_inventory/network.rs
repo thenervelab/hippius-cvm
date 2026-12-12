@@ -23,9 +23,9 @@ use super::{
 };
 
 /// Names that are never a physical NIC, whatever sysfs links.
-const VIRTUAL_PREFIXES: [&str; 14] = [
-    "lo", "virbr", "vnet", "veth", "docker", "br-", "tap", "tun", "wt", "wg", "macvtap", "vxlan",
-    "cni", "flannel",
+const VIRTUAL_PREFIXES: [&str; 16] = [
+    "lo", "virbr", "vnet", "hvt", "hvs", "veth", "docker", "br-", "tap", "tun", "wt", "wg",
+    "macvtap", "vxlan", "cni", "flannel",
 ];
 
 /// The NetBird interface's default name.

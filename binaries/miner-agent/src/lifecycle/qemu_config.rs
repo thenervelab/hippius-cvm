@@ -33,6 +33,11 @@ use crate::orders::types::NetSpec;
 /// Prefix of a tenant tap's deterministic name, `hvt<cid>`. libvirt
 /// reserves `vnet*` for the names it picks itself.
 pub const TENANT_TAP_PREFIX: &str = "hvt";
+/// Prefix of an isolated sandbox tap's deterministic name, `hvs<cid>`.
+pub const SANDBOX_TAP_PREFIX: &str = "hvs";
+/// Dedicated libvirt network for confidential sandboxes (`virbr-sbx`,
+/// `192.168.123.1/24`), separate at L2 from legacy VMs on `default`.
+pub const SANDBOX_NETWORK_NAME: &str = "hippius-sandbox";
 
 /// Filesystem root the miner-agent owns. The per-VM LUKS data disk
 /// must resolve to a path under it — never an arbitrary host path.
@@ -205,13 +210,14 @@ impl QemuConfig {
         if self.cid < crate::vsock::peer::MIN_GUEST_CID {
             return Err(MinerAgentError::LaunchInput("cid-reserved"));
         }
-        if let Some(NetSpec {
-            cap_mbps: Some(mbps),
-            ..
-        }) = self.net
-        {
-            if !(1..=crate::netpolicy::MAX_VM_CAP_MBPS).contains(&mbps) {
-                return Err(MinerAgentError::LaunchInput("net-cap"));
+        if let Some(net) = self.net {
+            if net.sandbox_bridge && !net.isolate {
+                return Err(MinerAgentError::LaunchInput("sandbox-bridge-must-isolate"));
+            }
+            if let Some(mbps) = net.cap_mbps {
+                if !(1..=crate::netpolicy::MAX_VM_CAP_MBPS).contains(&mbps) {
+                    return Err(MinerAgentError::LaunchInput("net-cap"));
+                }
             }
         }
         validate_input_path(&self.ovmf_path, "ovmf-path")?;
@@ -491,7 +497,20 @@ impl QemuConfig {
             }
             None => String::new(),
         };
-        let isolated = if net.isolate {
+        let (network_name, tap_prefix, dhcp_server) = if net.sandbox_bridge {
+            (
+                SANDBOX_NETWORK_NAME,
+                SANDBOX_TAP_PREFIX,
+                crate::netpolicy::render::SANDBOX_BRIDGE_ADDR,
+            )
+        } else {
+            (
+                "default",
+                TENANT_TAP_PREFIX,
+                crate::netpolicy::render::GUEST_BRIDGE_ADDR,
+            )
+        };
+        let isolated = if net.isolate || net.sandbox_bridge {
             "<port isolated='yes'/>\n      "
         } else {
             ""
@@ -505,16 +524,15 @@ impl QemuConfig {
                 String::new(),
                 format!(
                     "<parameter name='CTRL_IP_LEARNING' value='dhcp'/>\n        \
-                     <parameter name='DHCPSERVER' value='{}'/>\n      ",
-                    crate::netpolicy::render::GUEST_BRIDGE_ADDR,
+                     <parameter name='DHCPSERVER' value='{dhcp_server}'/>\n      ",
                 ),
             ),
         };
         format!(
             "<interface type='network'>\n      \
              {mac}\
-             <source network='default'/>\n      \
-             <target dev='{TENANT_TAP_PREFIX}{cid}'/>\n      \
+             <source network='{network_name}'/>\n      \
+             <target dev='{tap_prefix}{cid}'/>\n      \
              <model type='virtio'/>\n      \
              {bandwidth}\
              {isolated}\

@@ -51,6 +51,7 @@ pub mod evidence_bundle;
 pub mod flavor;
 pub mod graceful_exit;
 pub mod guardian;
+pub mod guest_firmware;
 pub mod heartbeat;
 pub mod host_attestor;
 pub mod host_attestor_challenge;

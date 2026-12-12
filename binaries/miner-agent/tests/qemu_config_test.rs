@@ -205,6 +205,7 @@ fn domain_xml_with_net_matches_known_answer() {
     cfg.net = Some(NetSpec {
         cap_mbps: Some(250),
         isolate: true,
+        sandbox_bridge: false,
     });
     assert_eq!(
         cfg.to_libvirt_xml(),
@@ -213,6 +214,54 @@ fn domain_xml_with_net_matches_known_answer() {
          EXPECTED_NET_INTERFACE"
     );
     assert!(EXPECTED_XML.contains(LEGACY_INTERFACE));
+}
+
+/// [`EXPECTED_NET_INTERFACE`] on the dedicated sandbox bridge (`HIGH-2`).
+const EXPECTED_SANDBOX_INTERFACE: &str = "\
+    <interface type='network'>
+      <source network='hippius-sandbox'/>
+      <target dev='hvs5'/>
+      <model type='virtio'/>
+      <bandwidth>
+        <inbound average='6103' peak='6103' burst='64'/>
+        <outbound average='6103' peak='6103' burst='64'/>
+      </bandwidth>
+      <port isolated='yes'/>
+      <filterref filter='clean-traffic'>
+        <parameter name='CTRL_IP_LEARNING' value='dhcp'/>
+        <parameter name='DHCPSERVER' value='192.168.123.1'/>
+      </filterref>
+    </interface>
+";
+
+#[test]
+fn domain_xml_with_sandbox_bridge_matches_known_answer() {
+    let mut cfg = kat_config();
+    cfg.net = Some(NetSpec {
+        cap_mbps: Some(50),
+        isolate: true,
+        sandbox_bridge: true,
+    });
+    assert!(cfg.validate().is_ok());
+    assert_eq!(
+        cfg.to_libvirt_xml(),
+        EXPECTED_XML.replace(LEGACY_INTERFACE, EXPECTED_SANDBOX_INTERFACE),
+    );
+}
+
+#[test]
+fn validate_refuses_sandbox_bridge_without_isolation() {
+    let mut cfg = kat_config();
+    cfg.net = Some(NetSpec {
+        cap_mbps: Some(50),
+        isolate: false,
+        sandbox_bridge: true,
+    });
+    assert_eq!(
+        cfg.validate().unwrap_err().to_string(),
+        hippius_miner_agent::MinerAgentError::LaunchInput("sandbox-bridge-must-isolate")
+            .to_string()
+    );
 }
 
 /// [`EXPECTED_NET_INTERFACE`] with the launch's DHCP reservation: the
@@ -247,6 +296,7 @@ fn domain_xml_with_a_dhcp_reservation_matches_known_answer() {
     cfg.net = Some(NetSpec {
         cap_mbps: Some(250),
         isolate: true,
+        sandbox_bridge: false,
     });
     cfg.dhcp = Some(reservation());
     assert_eq!(
@@ -271,6 +321,7 @@ fn net_without_cap_or_isolation_keeps_the_tap_name_and_filter() {
     cfg.net = Some(NetSpec {
         cap_mbps: None,
         isolate: false,
+        sandbox_bridge: false,
     });
     let xml = cfg.to_libvirt_xml();
     // IFNAMSIZ - 1 = 15: the largest CID still fits.
@@ -293,6 +344,7 @@ fn validate_bounds_the_net_cap() {
         cfg.net = Some(NetSpec {
             cap_mbps: cap,
             isolate: true,
+            sandbox_bridge: false,
         });
         assert_eq!(cfg.validate().is_ok(), ok, "{cap:?}");
     }

@@ -61,6 +61,7 @@ use serde::Deserialize;
 use serde_bytes::ByteBuf;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use super::peer::CidAllocator;
 use crate::edge_client::{EdgeClient, EnvelopeKind};
 use crate::error::MinerAgentError;
 
@@ -141,6 +142,30 @@ pub async fn handle_host_relay_conn<S>(
 where
     S: AsyncRead + Unpin,
 {
+    handle_host_relay_conn_for_cid(&mut stream, 0, None, edge, cancel).await
+}
+
+/// [`handle_host_relay_conn`] with positive Infra-CID authorization (`MED-2`):
+/// only a registered `DomainProfile::Infra` CID may connect; sandbox, tenant,
+/// and unknown/unrecovered CIDs are refused fail-closed before reading frames.
+pub async fn handle_host_relay_conn_for_cid<S>(
+    mut stream: S,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+    edge: &EdgeClient,
+    cancel: tokio_util::sync::CancellationToken,
+) -> HostRelayOutcome
+where
+    S: AsyncRead + Unpin,
+{
+    if let Some(alloc) = allocator {
+        if alloc.is_sandbox_cid(src_cid) {
+            return HostRelayOutcome::Ended("sandbox-cid");
+        }
+        if !alloc.is_infra_cid(src_cid) {
+            return HostRelayOutcome::Ended("non-infra-cid");
+        }
+    }
     let mut frames_relayed: u64 = 0;
     loop {
         let frame = tokio::select! {
@@ -239,6 +264,7 @@ fn log_relay(cid: u32, outcome: &HostRelayOutcome) {
 /// cap, transient-accept backoff, drain-on-cancel).
 #[cfg(target_os = "linux")]
 pub async fn run_host_relay_listener(
+    allocator: std::sync::Arc<CidAllocator>,
     edge: std::sync::Arc<EdgeClient>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
@@ -278,11 +304,21 @@ pub async fn run_host_relay_listener(
                         continue;
                     }
                 };
+                let src_cid = addr.cid();
+                if allocator.is_sandbox_cid(src_cid) {
+                    log_relay(src_cid, &HostRelayOutcome::Ended("sandbox-cid"));
+                    drop(stream);
+                    continue;
+                }
+                if !allocator.is_infra_cid(src_cid) {
+                    log_relay(src_cid, &HostRelayOutcome::Ended("non-infra-cid"));
+                    drop(stream);
+                    continue;
+                }
                 let permit = match Arc::clone(&permits).try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => { drop(stream); continue; }
                 };
-                let src_cid = addr.cid();
                 let edge = Arc::clone(&edge);
                 let cancel = cancel.clone();
                 conns.spawn(async move {
@@ -437,5 +473,33 @@ mod tests {
         let outcome =
             handle_host_relay_conn(server, edge().as_ref(), CancellationToken::new()).await;
         assert_eq!(outcome, HostRelayOutcome::Closed { frames_relayed: 0 });
+    }
+
+    #[tokio::test]
+    async fn sandbox_and_unknown_cids_are_refused_before_reading_frame() {
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-relay-1").unwrap();
+        let cid = alloc.allocate_for(&vm, true).unwrap();
+        let (_client, server) = tokio::io::duplex(64);
+        let outcome = handle_host_relay_conn_for_cid(
+            server,
+            cid,
+            Some(&alloc),
+            edge().as_ref(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(outcome, HostRelayOutcome::Ended("sandbox-cid"));
+
+        let (_client2, server2) = tokio::io::duplex(64);
+        let outcome2 = handle_host_relay_conn_for_cid(
+            server2,
+            999,
+            Some(&alloc),
+            edge().as_ref(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(outcome2, HostRelayOutcome::Ended("non-infra-cid"));
     }
 }

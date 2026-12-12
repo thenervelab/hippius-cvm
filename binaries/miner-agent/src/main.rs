@@ -42,10 +42,10 @@ use hippius_miner_agent::orders::{IdempotencyStore, OrderState, OrderVerifier, O
 use hippius_miner_agent::sev_asid::SysfsAsidSource;
 use hippius_miner_agent::vsock::MIN_GUEST_CID;
 use hippius_miner_agent::{
-    compute_launch_digest, load_cmdline, run_builder, run_pusher, Config, CvmLifecycle, DomainUuid,
-    EdgeClient, HeartbeatBuilder, HeartbeatClient, HeartbeatQueue, HostResources, ImageCache,
-    LaunchOrder, MetricsSource, MinerAgentError, MinerIdentity, ProcMetricsSource, QemuConfig,
-    ReqwestHeartbeatClient, Result, SequenceStore, SevLaunchDigest, VirshDriver, VmId,
+    compute_launch_digest, load_cmdline, run_builder, run_pusher_gated, Config, CvmLifecycle,
+    DomainUuid, EdgeClient, HeartbeatBuilder, HeartbeatClient, HeartbeatQueue, HostResources,
+    ImageCache, LaunchOrder, MetricsSource, MinerAgentError, MinerIdentity, ProcMetricsSource,
+    QemuConfig, ReqwestHeartbeatClient, Result, SequenceStore, SevLaunchDigest, VirshDriver, VmId,
 };
 
 /// Graceful-shutdown grace for the orders HTTP server — in-flight
@@ -1394,7 +1394,7 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
     let verifier = Arc::new(OrderVerifier::from_hex(&config.edge.order_signing_pubkey)?);
     let idem = Arc::new(IdempotencyStore::new());
     let dispatch_tasks = TaskTracker::new();
-    // `self_miner_id` + `clock` close the gemini-r1 High findings:
+    // `self_miner_id` + `clock` close the review-r1 High findings:
     // every order body MUST name this host (target binding) AND fall
     // within ±MAX_ORDER_AGE_SECS of this clock (freshness window).
     let clock: Arc<dyn hippius_miner_agent::orders::Clock> =
@@ -1524,8 +1524,12 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
         Arc::clone(&lifecycle),
         metrics,
     );
-    // `v3` capacity heartbeat — opt-in, because vali must accept `v3`
-    // before any miner emits it (capacity v2 deploy order).
+    // Schema chain `[heartbeat]` in `config.rs`: `v3` → `v7` are off unless
+    // enabled in the config (`schema_capacity` → `emit_pools`), while `v8`
+    // (`emit_host_software`) and `v9` (`emit_guest_firmwares`) follow
+    // `schema_agent_version` (`v6`) when left out. Turning any switch off
+    // turns off the ones that depend on it.
+    // `v3` capacity heartbeat.
     if config.heartbeat.schema_capacity {
         heartbeat_builder = heartbeat_builder.with_capacity_declaration(CapacityDeclarer {
             cvm_cpu_budget: config.host.cvm_cpu_budget,
@@ -1534,8 +1538,8 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
             asids: Arc::new(SysfsAsidSource::default()),
         });
     }
-    // `v4` disk heartbeat — opt-in for the same reason, and only on top
-    // of `v3` (the config refuses `schema_disk` alone).
+    // `v4` disk heartbeat, only on top of `v3` (the config refuses
+    // `schema_disk` without `schema_capacity`).
     if config.heartbeat.schema_disk {
         heartbeat_builder = heartbeat_builder.with_disk_declaration(DiskDeclarer {
             cvm_disk_gb_budget: u32::try_from(config.host.cvm_disk_gb_budget).unwrap_or(u32::MAX),
@@ -1545,16 +1549,14 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
             }),
         });
     }
-    // `v5` host-health heartbeat — opt-in for the same reason, and only on
-    // top of `v4` (the config refuses `schema_host_health` alone).
+    // `v5` host-health heartbeat, only on top of `v4` (the config refuses
+    // `schema_host_health` without `schema_disk`).
     if config.heartbeat.schema_host_health {
         heartbeat_builder = heartbeat_builder.with_host_health(Arc::new(
             hippius_miner_agent::host_health::SysHostHealthSource::default(),
         ));
     }
-    // `v6` agent-version heartbeat — opt-in, and only on top of `v5`. This
-    // is miner → vali data: the vali (and its ticket-validator) that
-    // accepts `v6` must be deployed before an operator turns this on.
+    // `v6` agent-version heartbeat, only on top of `v5`.
     if config.heartbeat.schema_agent_version {
         let tag = hippius_miner_agent::release::RELEASE_TAG;
         if !hippius_types::heartbeat::is_valid_agent_version(tag) {
@@ -1565,8 +1567,7 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
         }
         heartbeat_builder = heartbeat_builder.with_agent_version(tag.to_string());
     }
-    // `v7` storage heartbeat — opt-in, and only on top of `v6`. Miner →
-    // vali data again: the vali that accepts `v7` must be live first.
+    // `v7` storage heartbeat, only on top of `v6`.
     if config.heartbeat.emit_pools {
         heartbeat_builder = heartbeat_builder.with_storage_report(Arc::new(
             hippius_miner_agent::storage::StorageReporter::new(
@@ -1577,9 +1578,44 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
             .with_dedicated(lifecycle.dedicated()),
         ));
     }
+    // `v8` host-software heartbeat, on top of `v6`: its storage part is the
+    // `v7` report above, or vali's "storage not reported" marker.
+    if config.heartbeat.emit_host_software {
+        heartbeat_builder = heartbeat_builder.with_host_software(Arc::new(
+            hippius_miner_agent::heartbeat::host_software::SysHostSoftwareSource::default(),
+        ));
+    }
+    // `v9` guest-firmware heartbeat, only on top of `v8`. The globs were
+    // checked at config load.
+    if config.heartbeat.emit_guest_firmwares {
+        let globs = config
+            .heartbeat
+            .guest_firmware_globs
+            .iter()
+            .map(|g| hippius_miner_agent::heartbeat::guest_firmware::FirmwareGlob::parse(g))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(MinerAgentError::ConfigInvalid)?;
+        heartbeat_builder = heartbeat_builder.with_guest_firmwares(Arc::new(
+            hippius_miner_agent::heartbeat::guest_firmware::FileGuestFirmwareSource::new(globs),
+        ));
+    }
+    // Without a storage report, the v8/v9 parts ride on vali's "storage not
+    // reported" marker, only while vali announces it in its responses
+    // (otherwise `v6`): the pusher records the announcement, the builder
+    // reads it.
+    // The pusher re-checks it before every send and discards a marker
+    // heartbeat it no longer covers (a rollback seen on a retry or with
+    // heartbeats queued): at most one marker reaches a rolled-back vali.
+    let mut heartbeat_client = ReqwestHeartbeatClient::new(&config.edge, &identity)?;
+    let mut marker_gate = None;
+    if config.heartbeat.emit_host_software && !config.heartbeat.emit_pools {
+        let capability = hippius_miner_agent::heartbeat::StorageMarkerCapability::new();
+        heartbeat_builder = heartbeat_builder.with_storage_marker(capability.clone());
+        heartbeat_client = heartbeat_client.with_capability(capability.clone());
+        marker_gate = Some(capability);
+    }
     let heartbeat_builder = Arc::new(heartbeat_builder);
-    let heartbeat_client: Arc<dyn HeartbeatClient> =
-        Arc::new(ReqwestHeartbeatClient::new(&config.edge, &identity)?);
+    let heartbeat_client: Arc<dyn HeartbeatClient> = Arc::new(heartbeat_client);
     let heartbeat_build_task = tokio::spawn(run_builder(
         heartbeat_builder,
         Arc::clone(&heartbeat_queue),
@@ -1587,10 +1623,11 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
         Duration::from_secs(config.heartbeat.interval_secs),
         cancel.clone(),
     ));
-    let heartbeat_push_task = tokio::spawn(run_pusher(
+    let heartbeat_push_task = tokio::spawn(run_pusher_gated(
         heartbeat_queue,
         heartbeat_client,
         cancel.clone(),
+        marker_gate,
     ));
 
     // The AF_VSOCK relay is Linux-only — `tokio-vsock` is target-gated.
@@ -1620,7 +1657,8 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
                             >,
                         Arc::new(dialer),
                         progress.clone(),
-                    ),
+                    )
+                    .with_cid_allocator(lifecycle.cid_allocator()),
                 );
                 Some(tokio::spawn(
                     hippius_miner_agent::vsock::guardian_relay::run_guardian_relay_listener(
@@ -1793,6 +1831,7 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
     let host_challenge_task = match &config.host_attestor {
         Some(ha) if ha.enabled => Some(tokio::spawn(
             hippius_miner_agent::vsock::host_challenge::run_host_challenge_listener(
+                lifecycle.cid_allocator(),
                 Arc::clone(&edge),
                 cancel.clone(),
             ),
@@ -1812,6 +1851,7 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
     let host_relay_task = match &config.host_attestor {
         Some(ha) if ha.enabled => Some(tokio::spawn(
             hippius_miner_agent::vsock::host_relay::run_host_relay_listener(
+                lifecycle.cid_allocator(),
                 Arc::clone(&edge),
                 cancel.clone(),
             ),

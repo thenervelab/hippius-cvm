@@ -10,8 +10,8 @@
 //!   the two forms it is known to add are ignored (see
 //!   [`is_netbird_accept`]); any other foreign rule is drift and is
 //!   removed by the reload.
-//! - **Dynamic meter state.** The DNS meters' `elements` and the
-//!   `# count N` comment change with guest traffic.
+//! - **Dynamic meter state.** The DNS and SSH SYN meters' `elements` and
+//!   the `# count N` comment change with guest traffic.
 //! - **Element order.** An anonymous set (`{ "a", "b" }`) may be printed
 //!   in another order than it was written; its elements are sorted.
 //!
@@ -133,7 +133,8 @@ fn braces_balanced(block: &[String]) -> bool {
 }
 
 /// A whole `set` block: a dynamic set loses its `elements`; any other
-/// keeps them, sorted.
+/// keeps them collapsed onto one canonical sorted line so multi-line or
+/// hash-reordered `nft list set` outputs never look like drift.
 fn normalise_set(block: Vec<String>) -> Vec<String> {
     let dynamic = block
         .iter()
@@ -141,24 +142,61 @@ fn normalise_set(block: Vec<String>) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_elements = false;
     let mut depth = 0i64;
+    let mut elements_indent = String::new();
+    let mut elements_buf: Vec<String> = Vec::new();
     for line in block {
         if !in_elements && line.trim_start().starts_with("elements = {") {
             in_elements = true;
             depth = 0;
+            let trimmed_len = line.trim_start().len();
+            elements_indent = line[..line.len() - trimmed_len].to_string();
+            elements_buf.clear();
         }
         if in_elements {
             depth += line.matches('{').count() as i64 - line.matches('}').count() as i64;
             if !dynamic {
-                out.push(sort_anonymous_sets(&line));
+                elements_buf.push(line);
             }
             if depth <= 0 {
+                if !dynamic {
+                    out.push(normalise_static_elements(&elements_indent, &elements_buf));
+                    elements_buf.clear();
+                }
                 in_elements = false;
             }
             continue;
         }
         out.push(line);
     }
+    if in_elements && !dynamic {
+        out.extend(elements_buf);
+    }
     out
+}
+
+fn normalise_static_elements(indent: &str, lines: &[String]) -> String {
+    let joined = lines.join(" ");
+    let Some(open) = joined.find('{') else {
+        return joined;
+    };
+    let Some(close) = joined.rfind('}') else {
+        return joined;
+    };
+    if close <= open {
+        return joined;
+    }
+    let inner = &joined[open + 1..close];
+    let mut items: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    items.sort_unstable();
+    if items.is_empty() {
+        format!("{indent}elements = {{ }}")
+    } else {
+        format!("{indent}elements = {{ {} }}", items.join(", "))
+    }
 }
 
 /// Sort the elements of every one-line `{ a, b, … }` in `line`.
@@ -194,21 +232,30 @@ pub(crate) mod tests {
     /// re-injected its accepts (counters as `nft -s` prints them).
     pub(crate) const LIVE_INET: &str = "\
 table inet hippius_guest {
+	set blocked_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 1.1.1.1, 8.8.4.4/31,
+			     9.9.9.0/24 }
+	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
 		oifname \"wt0\" ct state established,related counter accept
 		iifname \"wt0\" counter accept
-		iifname \"virbr0\" meta nfproto ipv6 counter comment \"guest-ipv6\"
-		iifname \"virbr0\" oifname != { \"virbr0\", \"bond_public\" } counter comment \"guest-not-uplink\"
+		iifname { \"virbr-sbx\", \"virbr0\" } meta nfproto ipv6 counter comment \"guest-ipv6\"
+		iifname { \"virbr-sbx\", \"virbr0\" } oifname != \"bond_public\" counter comment \"guest-not-uplink\"
+		iifname { \"virbr-sbx\", \"virbr0\" } oifname \"bond_public\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter comment \"guest-private-egress\"
+		iifname { \"virbr-sbx\", \"virbr0\" } oifname \"bond_public\" ip daddr @blocked_v4 counter comment \"guest-hippius-infra\"
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
 		iifname \"wt0\" counter accept
-		iifname != \"virbr0\" accept
+		iifname != { \"virbr-sbx\", \"virbr0\" } accept
 		ct direction reply accept
 		meta nfproto ipv6 counter comment \"guest-host-ipv6\"
 		udp dport 67 accept comment \"guest-dhcp\"
-		ip daddr 192.168.122.1 meta l4proto { tcp, udp } th dport 53 accept comment \"guest-dns\"
+		iifname \"virbr0\" ip daddr 192.168.122.1 meta l4proto { tcp, udp } th dport 53 accept comment \"guest-dns\"
+		iifname \"virbr-sbx\" ip daddr 192.168.123.1 meta l4proto { tcp, udp } th dport 53 accept comment \"sandbox-dns\"
 		counter comment \"guest-host\"
 	}
 }
@@ -217,18 +264,27 @@ table inet hippius_guest {
     /// The same table right after the agent loaded it.
     pub(crate) const LOADED_INET: &str = "\
 table inet hippius_guest {
+	set blocked_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { 1.1.1.1, 8.8.4.4/31,
+			     9.9.9.0/24 }
+	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname \"virbr0\" meta nfproto ipv6 counter comment \"guest-ipv6\"
-		iifname \"virbr0\" oifname != { \"bond_public\", \"virbr0\" } counter comment \"guest-not-uplink\"
+		iifname { \"virbr0\", \"virbr-sbx\" } meta nfproto ipv6 counter comment \"guest-ipv6\"
+		iifname { \"virbr0\", \"virbr-sbx\" } oifname != \"bond_public\" counter comment \"guest-not-uplink\"
+		iifname { \"virbr0\", \"virbr-sbx\" } oifname \"bond_public\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter comment \"guest-private-egress\"
+		iifname { \"virbr0\", \"virbr-sbx\" } oifname \"bond_public\" ip daddr @blocked_v4 counter comment \"guest-hippius-infra\"
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
-		iifname != \"virbr0\" accept
+		iifname != { \"virbr0\", \"virbr-sbx\" } accept
 		ct direction reply accept
 		meta nfproto ipv6 counter comment \"guest-host-ipv6\"
 		udp dport 67 accept comment \"guest-dhcp\"
-		ip daddr 192.168.122.1 meta l4proto { tcp, udp } th dport 53 accept comment \"guest-dns\"
+		iifname \"virbr0\" ip daddr 192.168.122.1 meta l4proto { tcp, udp } th dport 53 accept comment \"guest-dns\"
+		iifname \"virbr-sbx\" ip daddr 192.168.123.1 meta l4proto { tcp, udp } th dport 53 accept comment \"sandbox-dns\"
 		counter comment \"guest-host\"
 	}
 }
@@ -242,10 +298,31 @@ table bridge hippius_guest_br {
 		flags dynamic,timeout
 		timeout 1m
 	}
+	set ssh_syn_rate {
+		type ifname
+		size 4096
+		flags dynamic,timeout
+		timeout 1m
+	}
+	chain prerouting {
+		type filter hook prerouting priority filter - 10; policy accept;
+		iifname \"hvs*\" arp saddr ip 192.168.123.1 counter comment \"sandbox-arp-gw-spoof\"
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname \"hvs*\" counter comment \"sandbox-l2-isolate\"
+		oifname \"hvs*\" counter comment \"sandbox-l2-isolate-in\"
+	}
+	chain guest {
+		tcp dport { 25, 465, 587, 2525 } iifname . ether saddr != @smtp_allowed counter comment \"guest-smtp\"
+		ip daddr { 192.168.122.1, 192.168.123.1 } meta l4proto { tcp, udp } th dport 53 update @dns_pps { iifname limit rate over 20/second burst 5 packets } counter comment \"guest-dns-pps\"
+		tcp dport 22 tcp flags syn / syn,ack update @ssh_syn_rate { iifname limit rate over 30/minute burst 15 packets } counter comment \"guest-ssh-scan\"
+	}
 }
 ";
 
-    /// The meter once a guest has asked for DNS.
+    /// The meters once guests have asked for DNS and opened outbound SSH,
+    /// with the anonymous SMTP port set printed in another hash order.
     pub(crate) const LIVE_METER: &str = "\
 table bridge hippius_guest_br {
 	set dns_pps {
@@ -254,6 +331,28 @@ table bridge hippius_guest_br {
 		flags dynamic,timeout
 		timeout 1m
 		elements = { \"vnet33\" limit rate over 20/second timeout 1m expires 35s409ms }
+	}
+	set ssh_syn_rate {
+		type ifname
+		size 4096 # count 2
+		flags dynamic,timeout
+		timeout 1m
+		elements = { \"vnet33\" limit rate over 30/minute burst 15 packets timeout 1m expires 52s101ms,
+		             \"hvt12\" limit rate over 30/minute burst 15 packets timeout 1m expires 19s800ms }
+	}
+	chain prerouting {
+		type filter hook prerouting priority filter - 10; policy accept;
+		iifname \"hvs*\" arp saddr ip 192.168.123.1 counter comment \"sandbox-arp-gw-spoof\"
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname \"hvs*\" counter comment \"sandbox-l2-isolate\"
+		oifname \"hvs*\" counter comment \"sandbox-l2-isolate-in\"
+	}
+	chain guest {
+		tcp dport { 465, 2525, 587, 25 } iifname . ether saddr != @smtp_allowed counter comment \"guest-smtp\"
+		ip daddr { 192.168.122.1, 192.168.123.1 } meta l4proto { udp, tcp } th dport 53 update @dns_pps { iifname limit rate over 20/second burst 5 packets } counter comment \"guest-dns-pps\"
+		tcp dport 22 tcp flags syn / syn,ack update @ssh_syn_rate { iifname limit rate over 30/minute burst 15 packets } counter comment \"guest-ssh-scan\"
 	}
 }
 ";
@@ -289,6 +388,22 @@ table bridge hippius_guest_br {
         );
         // A different uplink.
         assert_ne!(normalise(&LIVE_INET.replace("bond_public", "eno1")), loaded);
+        // Missing private-egress prefix or flushed blocked_v4 element is drift.
+        assert_ne!(
+            normalise(&LIVE_INET.replace("169.254.0.0/16, ", "")),
+            loaded
+        );
+        assert_ne!(normalise(&LIVE_INET.replace("1.1.1.1, ", "")), loaded);
+        // Edits to SMTP ports or the SSH SYN meter rule are drift.
+        let bridge_loaded = normalise(LOADED_METER);
+        assert_ne!(
+            normalise(&LIVE_METER.replace("465, 2525, 587, 25", "25")),
+            bridge_loaded
+        );
+        assert_ne!(
+            normalise(&LIVE_METER.replace("30/minute", "60/minute")),
+            bridge_loaded
+        );
     }
 
     #[test]
@@ -301,10 +416,23 @@ table bridge hippius_guest_br {
         };
         let a = "\"vnet4\" . 52:54:00:12:34:56, \"hvt9\" . 52:54:00:12:34:57";
         let b = "\"hvt9\" . 52:54:00:12:34:57, \"vnet4\" . 52:54:00:12:34:56";
+        let multiline = "\"vnet4\" . 52:54:00:12:34:56,\n\t\t\t     \"hvt9\" . 52:54:00:12:34:57";
         assert_eq!(normalise(&set(a)), normalise(&set(b)));
+        assert_eq!(normalise(&set(a)), normalise(&set(multiline)));
         assert_ne!(
             normalise(&set(a)),
             normalise(&set("\"vnet4\" . 52:54:00:12:34:56"))
+        );
+
+        let blocked = |elements: &str| {
+            format!(
+                "table inet t {{\n\tset blocked_v4 {{\n\t\ttype ipv4_addr\n\t\tflags interval\n\
+                 \t\telements = {{ {elements} }}\n\t}}\n}}\n"
+            )
+        };
+        assert_eq!(
+            normalise(&blocked("1.1.1.1, 8.8.4.4/31, 9.9.9.0/24")),
+            normalise(&blocked("9.9.9.0/24,\n\t\t\t     1.1.1.1, 8.8.4.4/31"))
         );
     }
 

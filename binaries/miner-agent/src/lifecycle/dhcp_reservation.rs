@@ -49,14 +49,54 @@ use crate::error::{MinerAgentError, Result};
 
 /// The libvirt network tenant NICs are on.
 pub const NETWORK: &str = "default";
+/// Dedicated libvirt network isolated sandbox NICs are on (`HIGH-2`).
+pub const SANDBOX_NETWORK: &str = super::qemu_config::SANDBOX_NETWORK_NAME;
 
 /// Under the agent's state root.
 pub const DIR: &str = "net-lease";
+/// Under the agent's state root for `hippius-sandbox` leases.
+pub const SANDBOX_DIR: &str = "net-lease-sandbox";
 
-/// The first three bytes of every reserved MAC: locally administered,
-/// unicast, and never one libvirt picks itself (`52:54:00`). An entry
-/// with this prefix on the network is the agent's.
+/// The first three bytes of every reserved MAC on `default`: locally
+/// administered, unicast, and never one libvirt picks itself (`52:54:00`).
 pub const MAC_PREFIX: &str = "02:68:76";
+/// The first three bytes of every reserved MAC on `hippius-sandbox`.
+pub const SANDBOX_MAC_PREFIX: &str = "02:68:77";
+
+/// Libvirt network XML definition for `hippius-sandbox` (`virbr-sbx`,
+/// `192.168.123.1/24`), created + activated automatically before the first
+/// sandbox domain starts.
+pub const SANDBOX_NETWORK_XML: &str = "\
+<network>
+  <name>hippius-sandbox</name>
+  <forward mode='nat'/>
+  <bridge name='virbr-sbx' stp='on' delay='0'/>
+  <ip address='192.168.123.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.123.2' end='192.168.123.254'/>
+    </dhcp>
+  </ip>
+</network>
+";
+
+#[derive(Debug, Clone, Copy)]
+struct LeaseScope {
+    network: &'static str,
+    dir: &'static str,
+    mac_prefix: &'static str,
+}
+
+const DEFAULT_SCOPE: LeaseScope = LeaseScope {
+    network: NETWORK,
+    dir: DIR,
+    mac_prefix: MAC_PREFIX,
+};
+
+const SANDBOX_SCOPE: LeaseScope = LeaseScope {
+    network: SANDBOX_NETWORK,
+    dir: SANDBOX_DIR,
+    mac_prefix: SANDBOX_MAC_PREFIX,
+};
 
 /// `net/ip-range-exhausted`.
 const EXHAUSTED: MinerAgentError = MinerAgentError::NetReservation("ip-range-exhausted");
@@ -80,8 +120,8 @@ impl DhcpReservation {
         format!("<host mac='{}' ip='{}'/>", self.mac, self.ip)
     }
 
-    fn is_valid(&self) -> bool {
-        is_mac(&self.mac) && self.mac.starts_with(MAC_PREFIX)
+    fn is_valid_for(&self, prefix: &str) -> bool {
+        is_mac(&self.mac) && self.mac.starts_with(prefix)
     }
 }
 
@@ -213,6 +253,10 @@ pub fn parse_leases(table: &str) -> Vec<Binding> {
 /// `n = 0, 1, …`, that no other reservation holds. Stable for a VM as
 /// long as nothing collides, and recorded once picked.
 pub fn derive_mac(vm_id: &VmId, taken: &HashSet<String>) -> String {
+    derive_mac_with_prefix(MAC_PREFIX, vm_id, taken)
+}
+
+pub fn derive_mac_with_prefix(prefix: &str, vm_id: &VmId, taken: &HashSet<String>) -> String {
     (0u32..)
         .map(|n| {
             let mut h = Sha256::new();
@@ -220,7 +264,7 @@ pub fn derive_mac(vm_id: &VmId, taken: &HashSet<String>) -> String {
             h.update(vm_id.as_str().as_bytes());
             h.update(n.to_be_bytes());
             let d = h.finalize();
-            format!("{MAC_PREFIX}:{:02x}:{:02x}:{:02x}", d[0], d[1], d[2])
+            format!("{prefix}:{:02x}:{:02x}:{:02x}", d[0], d[1], d[2])
         })
         .find(|mac| !taken.contains(mac))
         .unwrap_or_default()
@@ -256,9 +300,24 @@ pub fn plan(
     net: &NetworkDhcp,
     leases: &[Binding],
 ) -> Result<Plan> {
+    plan_with_prefix(MAC_PREFIX, vm_id, current, others, net, leases)
+}
+
+fn plan_with_prefix(
+    mac_prefix: &str,
+    vm_id: &VmId,
+    current: Option<&DhcpReservation>,
+    others: &[DhcpReservation],
+    net: &NetworkDhcp,
+    leases: &[Binding],
+) -> Result<Plan> {
     let mac = match current {
         Some(r) => r.mac.clone(),
-        None => derive_mac(vm_id, &others.iter().map(|r| r.mac.clone()).collect()),
+        None => derive_mac_with_prefix(
+            mac_prefix,
+            vm_id,
+            &others.iter().map(|r| r.mac.clone()).collect(),
+        ),
     };
     let foreign = |b: &Binding| b.mac.as_deref() != Some(mac.as_str());
     let taken: HashSet<Ipv4Addr> = others
@@ -325,16 +384,32 @@ pub fn dir(state_root: &Path) -> PathBuf {
     state_root.join(DIR)
 }
 
+fn scope_dir(scope: LeaseScope, state_root: &Path) -> PathBuf {
+    state_root.join(scope.dir)
+}
+
 pub fn record_path(state_root: &Path, vm_id: &VmId) -> PathBuf {
     dir(state_root).join(vm_id.as_str())
+}
+
+fn scope_record_path(scope: LeaseScope, state_root: &Path, vm_id: &VmId) -> PathBuf {
+    scope_dir(scope, state_root).join(vm_id.as_str())
 }
 
 /// `Ok(None)`: no record. A record that cannot be read or parsed, or
 /// names a MAC outside [`MAC_PREFIX`], is an error, never "absent".
 pub fn read(state_root: &Path, vm_id: &VmId) -> Result<Option<DhcpReservation>> {
-    match std::fs::read(record_path(state_root, vm_id)) {
+    read_scoped(DEFAULT_SCOPE, state_root, vm_id)
+}
+
+fn read_scoped(
+    scope: LeaseScope,
+    state_root: &Path,
+    vm_id: &VmId,
+) -> Result<Option<DhcpReservation>> {
+    match std::fs::read(scope_record_path(scope, state_root, vm_id)) {
         Ok(bytes) => match serde_json::from_slice::<DhcpReservation>(&bytes) {
-            Ok(r) if r.is_valid() => Ok(Some(r)),
+            Ok(r) if r.is_valid_for(scope.mac_prefix) => Ok(Some(r)),
             _ => Err(FAILED),
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -342,9 +417,18 @@ pub fn read(state_root: &Path, vm_id: &VmId) -> Result<Option<DhcpReservation>> 
     }
 }
 
-/// Every VM's record on this host.
+/// Every VM's record on this host (`default` network).
 pub fn list(state_root: &Path) -> Result<Vec<(VmId, DhcpReservation)>> {
-    let entries = match std::fs::read_dir(dir(state_root)) {
+    list_scoped(DEFAULT_SCOPE, state_root)
+}
+
+/// Every sandbox VM's record on this host (`hippius-sandbox` network).
+pub fn list_sandbox(state_root: &Path) -> Result<Vec<(VmId, DhcpReservation)>> {
+    list_scoped(SANDBOX_SCOPE, state_root)
+}
+
+fn list_scoped(scope: LeaseScope, state_root: &Path) -> Result<Vec<(VmId, DhcpReservation)>> {
+    let entries = match std::fs::read_dir(scope_dir(scope, state_root)) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => return Err(FAILED),
@@ -356,7 +440,7 @@ pub fn list(state_root: &Path) -> Result<Vec<(VmId, DhcpReservation)>> {
             // A temp file of an interrupted write.
             continue;
         };
-        if let Some(r) = read(state_root, &vm)? {
+        if let Some(r) = read_scoped(scope, state_root, &vm)? {
             out.push((vm, r));
         }
     }
@@ -364,40 +448,93 @@ pub fn list(state_root: &Path) -> Result<Vec<(VmId, DhcpReservation)>> {
     Ok(out)
 }
 
-fn write(state_root: &Path, vm_id: &VmId, r: &DhcpReservation) -> Result<()> {
+fn write_scoped(
+    scope: LeaseScope,
+    state_root: &Path,
+    vm_id: &VmId,
+    r: &DhcpReservation,
+) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(r).map_err(|_| FAILED)?;
-    super::vm_pool::write_durable(&dir(state_root), &record_path(state_root, vm_id), &bytes)
-        .map_err(|_| FAILED)
+    super::vm_pool::write_durable(
+        &scope_dir(scope, state_root),
+        &scope_record_path(scope, state_root, vm_id),
+        &bytes,
+    )
+    .map_err(|_| FAILED)
 }
 
-fn remove(state_root: &Path, vm_id: &VmId) -> Result<()> {
-    match std::fs::remove_file(record_path(state_root, vm_id)) {
+fn remove_scoped(scope: LeaseScope, state_root: &Path, vm_id: &VmId) -> Result<()> {
+    match std::fs::remove_file(scope_record_path(scope, state_root, vm_id)) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(FAILED),
     }
 }
 
-async fn network(driver: &dyn LibvirtDriver) -> Result<NetworkDhcp> {
-    let xml = driver.network_xml(NETWORK).await.map_err(|_| FAILED)?;
+/// Verify that `virsh net-dumpxml hippius-sandbox` matches the exact
+/// dedicated bridge (`virbr-sbx`), NAT forward mode, `192.168.123.1/24`
+/// gateway, and `192.168.123.2..=192.168.123.254` DHCP bounds (`HIGH-2`
+/// anti-bypass: never trust an existing network definition by name alone).
+pub fn verify_sandbox_network_xml(xml: &str) -> Result<()> {
+    let bridge_ok = all_tag_attrs(xml, "bridge")
+        .into_iter()
+        .any(|a| attr(a, "name").as_deref() == Some("virbr-sbx"));
+    let forward_ok = all_tag_attrs(xml, "forward")
+        .into_iter()
+        .any(|a| attr(a, "mode").as_deref() == Some("nat"));
+    let ip_ok = all_tag_attrs(xml, "ip").into_iter().any(|a| {
+        attr(a, "address").as_deref() == Some("192.168.123.1")
+            && (attr(a, "netmask").as_deref() == Some("255.255.255.0")
+                || attr(a, "prefix").as_deref() == Some("24"))
+    });
+    if !bridge_ok || !forward_ok || !ip_ok {
+        return Err(MinerAgentError::NetReservation(
+            "sandbox-net-topology-mismatch",
+        ));
+    }
+    let parsed = parse_network(xml)?;
+    let min_ip = u32::from(Ipv4Addr::new(192, 168, 123, 2));
+    let max_ip = u32::from(Ipv4Addr::new(192, 168, 123, 254));
+    if parsed.ranges.is_empty()
+        || parsed
+            .ranges
+            .iter()
+            .any(|(s, e)| u32::from(*s) < min_ip || u32::from(*e) > max_ip)
+    {
+        return Err(MinerAgentError::NetReservation(
+            "sandbox-net-topology-mismatch",
+        ));
+    }
+    Ok(())
+}
+
+async fn network_scoped(scope: LeaseScope, driver: &dyn LibvirtDriver) -> Result<NetworkDhcp> {
+    let xml = driver
+        .network_xml(scope.network)
+        .await
+        .map_err(|_| FAILED)?;
+    if scope.network == SANDBOX_NETWORK {
+        verify_sandbox_network_xml(&xml)?;
+    }
     parse_network(&xml)
 }
 
-async fn update(
+async fn update_scoped(
+    scope: LeaseScope,
     driver: &dyn LibvirtDriver,
     net: &NetworkDhcp,
     op: DhcpHostOp,
     r: &DhcpReservation,
 ) -> Result<()> {
     driver
-        .network_update_dhcp_host(NETWORK, op, net.parent_index, &r.host_xml())
+        .network_update_dhcp_host(scope.network, op, net.parent_index, &r.host_xml())
         .await
         .map_err(|_| FAILED)
 }
 
-async fn leases(driver: &dyn LibvirtDriver) -> Result<Vec<Binding>> {
+async fn leases_scoped(scope: LeaseScope, driver: &dyn LibvirtDriver) -> Result<Vec<Binding>> {
     let table = driver
-        .network_dhcp_leases(NETWORK)
+        .network_dhcp_leases(scope.network)
         .await
         .map_err(|_| FAILED)?;
     Ok(parse_leases(&table))
@@ -407,44 +544,61 @@ async fn leases(driver: &dyn LibvirtDriver) -> Result<Vec<Binding>> {
 /// chosen address between the lease read and the entry landing.
 const ENSURE_ATTEMPTS: usize = 3;
 
-/// Reserve (or re-confirm) `vm_id`'s MAC and address and make sure the
-/// network carries its entry. Idempotent. The caller serialises calls:
-/// two concurrent plans could pick the same address.
-///
-/// The agent's lock does not hold dnsmasq back: a client launched without
-/// a spec can lease the chosen address before the entry lands (and
-/// dnsmasq then keeps it leased to that client). So the leases are read
-/// again once the entry is on: an address now leased to another MAC is
-/// given up and the plan run again, which deletes that entry.
+/// Reserve (or re-confirm) `vm_id`'s MAC and address on `default`.
 pub async fn ensure(
     driver: &dyn LibvirtDriver,
     state_root: &Path,
     vm_id: &VmId,
 ) -> Result<DhcpReservation> {
+    ensure_scoped(DEFAULT_SCOPE, driver, state_root, vm_id).await
+}
+
+/// Ensure the dedicated `hippius-sandbox` network (`virbr-sbx`,
+/// `192.168.123.1/24`) is defined and active, then reserve `vm_id`'s
+/// MAC (`02:68:77:...`) and `192.168.123.x` address on it (`HIGH-2`).
+pub async fn ensure_sandbox(
+    driver: &dyn LibvirtDriver,
+    state_root: &Path,
+    vm_id: &VmId,
+) -> Result<DhcpReservation> {
+    driver
+        .ensure_network_active(SANDBOX_NETWORK, SANDBOX_NETWORK_XML)
+        .await
+        .map_err(|_| FAILED)?;
+    ensure_scoped(SANDBOX_SCOPE, driver, state_root, vm_id).await
+}
+
+async fn ensure_scoped(
+    scope: LeaseScope,
+    driver: &dyn LibvirtDriver,
+    state_root: &Path,
+    vm_id: &VmId,
+) -> Result<DhcpReservation> {
     for _ in 0..ENSURE_ATTEMPTS {
-        let mut others = list(state_root)?;
+        let mut others = list_scoped(scope, state_root)?;
         let current = others
             .iter()
             .position(|(vm, _)| vm == vm_id)
             .map(|i| others.remove(i).1);
         let others: Vec<DhcpReservation> = others.into_iter().map(|(_, r)| r).collect();
-        let net = network(driver).await?;
-        let plan = plan(
+        let net = network_scoped(scope, driver).await?;
+        let plan = plan_with_prefix(
+            scope.mac_prefix,
             vm_id,
             current.as_ref(),
             &others,
             &net,
-            &leases(driver).await?,
+            &leases_scoped(scope, driver).await?,
         )?;
         if current.as_ref() != Some(&plan.reservation) {
-            write(state_root, vm_id, &plan.reservation)?;
+            write_scoped(scope, state_root, vm_id, &plan.reservation)?;
         }
         for stale in &plan.stale {
-            update(driver, &net, DhcpHostOp::Delete, stale).await?;
+            update_scoped(scope, driver, &net, DhcpHostOp::Delete, stale).await?;
         }
-        update(driver, &net, plan.apply, &plan.reservation).await?;
+        update_scoped(scope, driver, &net, plan.apply, &plan.reservation).await?;
         let r = plan.reservation;
-        let raced = leases(driver)
+        let raced = leases_scoped(scope, driver)
             .await?
             .iter()
             .any(|b| b.ip == r.ip && b.mac.as_deref() != Some(r.mac.as_str()));
@@ -456,14 +610,30 @@ pub async fn ensure(
 }
 
 /// Drop `vm_id`'s reservation (§24 destroy): its network entry, then its
-/// record. The record goes even if the entry could not be deleted: an
-/// entry without a record is an orphan the next [`reconcile`] deletes,
-/// and it keeps its address taken until then.
+/// record.
 pub async fn release(driver: &dyn LibvirtDriver, state_root: &Path, vm_id: &VmId) -> Result<()> {
-    let Some(r) = read(state_root, vm_id)? else {
+    release_scoped(DEFAULT_SCOPE, driver, state_root, vm_id).await
+}
+
+/// Drop `vm_id`'s `hippius-sandbox` reservation, if any.
+pub async fn release_sandbox(
+    driver: &dyn LibvirtDriver,
+    state_root: &Path,
+    vm_id: &VmId,
+) -> Result<()> {
+    release_scoped(SANDBOX_SCOPE, driver, state_root, vm_id).await
+}
+
+async fn release_scoped(
+    scope: LeaseScope,
+    driver: &dyn LibvirtDriver,
+    state_root: &Path,
+    vm_id: &VmId,
+) -> Result<()> {
+    let Some(r) = read_scoped(scope, state_root, vm_id)? else {
         return Ok(());
     };
-    let entry = match network(driver).await {
+    let entry = match network_scoped(scope, driver).await {
         Ok(net) => {
             let mut result = Ok(());
             for b in net.hosts.iter().filter(|b| b.mac.as_ref() == Some(&r.mac)) {
@@ -471,7 +641,9 @@ pub async fn release(driver: &dyn LibvirtDriver, state_root: &Path, vm_id: &VmId
                     mac: r.mac.clone(),
                     ip: b.ip,
                 };
-                if let Err(err) = update(driver, &net, DhcpHostOp::Delete, &entry).await {
+                if let Err(err) =
+                    update_scoped(scope, driver, &net, DhcpHostOp::Delete, &entry).await
+                {
                     result = Err(err);
                 }
             }
@@ -479,7 +651,7 @@ pub async fn release(driver: &dyn LibvirtDriver, state_root: &Path, vm_id: &VmId
         }
         Err(err) => Err(err),
     };
-    remove(state_root, vm_id)?;
+    remove_scoped(scope, state_root, vm_id)?;
     entry
 }
 
@@ -516,6 +688,37 @@ pub async fn reconcile(
     gone: &HashSet<VmId>,
     domain_macs: Option<&HashSet<String>>,
 ) -> Result<Reconciled> {
+    reconcile_scoped(DEFAULT_SCOPE, driver, state_root, gone, domain_macs).await
+}
+
+/// Reconcile `hippius-sandbox` DHCP reservations at agent start. When no
+/// sandbox records exist and `hippius-sandbox` is not defined on this host,
+/// returns `Ok(Reconciled::default())` without creating the network.
+pub async fn reconcile_sandbox(
+    driver: &dyn LibvirtDriver,
+    state_root: &Path,
+    gone: &HashSet<VmId>,
+    domain_macs: Option<&HashSet<String>>,
+) -> Result<Reconciled> {
+    let has_records = !list_scoped(SANDBOX_SCOPE, state_root)?.is_empty();
+    if has_records {
+        driver
+            .ensure_network_active(SANDBOX_NETWORK, SANDBOX_NETWORK_XML)
+            .await
+            .map_err(|_| FAILED)?;
+    } else if driver.network_xml(SANDBOX_NETWORK).await.is_err() {
+        return Ok(Reconciled::default());
+    }
+    reconcile_scoped(SANDBOX_SCOPE, driver, state_root, gone, domain_macs).await
+}
+
+async fn reconcile_scoped(
+    scope: LeaseScope,
+    driver: &dyn LibvirtDriver,
+    state_root: &Path,
+    gone: &HashSet<VmId>,
+    domain_macs: Option<&HashSet<String>>,
+) -> Result<Reconciled> {
     let mut done = Reconciled::default();
     let mut first_err = None;
     let mut keep = |result: Result<()>| match result {
@@ -525,14 +728,17 @@ pub async fn reconcile(
             false
         }
     };
-    for (vm, _) in list(state_root)?.iter().filter(|(vm, _)| gone.contains(vm)) {
-        if keep(release(driver, state_root, vm).await) {
+    for (vm, _) in list_scoped(scope, state_root)?
+        .iter()
+        .filter(|(vm, _)| gone.contains(vm))
+    {
+        if keep(release_scoped(scope, driver, state_root, vm).await) {
             done.released += 1;
         }
     }
-    let records = list(state_root)?;
-    let net = network(driver).await?;
-    let leases = leases(driver).await?;
+    let records = list_scoped(scope, state_root)?;
+    let net = network_scoped(scope, driver).await?;
+    let leases = leases_scoped(scope, driver).await?;
     for (_, r) in &records {
         if leases
             .iter()
@@ -544,7 +750,7 @@ pub async fn reconcile(
             .hosts
             .iter()
             .any(|b| b.mac.as_ref() == Some(&r.mac) && b.ip == r.ip);
-        if !present && keep(update(driver, &net, DhcpHostOp::Add, r).await) {
+        if !present && keep(update_scoped(scope, driver, &net, DhcpHostOp::Add, r).await) {
             done.readded += 1;
         }
     }
@@ -556,14 +762,14 @@ pub async fn reconcile(
         let Some(mac) = b.mac.as_deref() else {
             continue;
         };
-        if !mac.starts_with(MAC_PREFIX) || known.contains(mac) || domain_macs.contains(mac) {
+        if !mac.starts_with(scope.mac_prefix) || known.contains(mac) || domain_macs.contains(mac) {
             continue;
         }
         let orphan = DhcpReservation {
             mac: mac.to_string(),
             ip: b.ip,
         };
-        if keep(update(driver, &net, DhcpHostOp::Delete, &orphan).await) {
+        if keep(update_scoped(scope, driver, &net, DhcpHostOp::Delete, &orphan).await) {
             done.orphans_deleted += 1;
         }
     }
@@ -1048,5 +1254,22 @@ mod tests {
                 .unwrap(),
             Reconciled::default()
         );
+    }
+
+    #[test]
+    fn verify_sandbox_network_xml_rejects_wrong_bridge_or_subnet() {
+        assert!(verify_sandbox_network_xml(SANDBOX_NETWORK_XML).is_ok());
+        for bad in [
+            SANDBOX_NETWORK_XML.replace("virbr-sbx", "virbr0"),
+            SANDBOX_NETWORK_XML.replace("mode='nat'", "mode='route'"),
+            SANDBOX_NETWORK_XML.replace("192.168.123.1", "192.168.122.1"),
+            SANDBOX_NETWORK_XML.replace("192.168.123.254", "192.168.124.10"),
+        ] {
+            assert_eq!(
+                verify_sandbox_network_xml(&bad).unwrap_err().to_string(),
+                "net/sandbox-net-topology-mismatch",
+                "{bad}"
+            );
+        }
     }
 }

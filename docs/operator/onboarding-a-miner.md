@@ -524,6 +524,36 @@ The agent heartbeats to the Edge every `heartbeat.interval_secs`
 `/var/lib/hippius-miner/heartbeat.seq`. vali rejects a non-monotonic
 sequence as replay, so do not restore that file from a backup.
 
+### Heartbeat schemas v8 and v9, and rollback compatibility with `v2026.10.26`
+
+Releases after `v2026.10.26` turn on two record-only heartbeat extensions
+whenever `[heartbeat] schema_agent_version = true` (v6) is enabled and
+nothing overrides them, once `vali` announces `heartbeat-storage-not-reported`
+in its heartbeat response:
+
+- **v8 (`emit_host_software`)** — self-reported host kernel release and OS
+  (`/proc/sys/kernel/osrelease` and `/etc/os-release` `PRETTY_NAME` /
+  `VERSION_ID`), for operator display only.
+- **v9 (`emit_guest_firmwares`)** — read-only path and SHA-256 of each file
+  matching `[heartbeat] guest_firmware_globs` (default
+  `["/var/lib/hippius-miner/ovmf*.fd"]`, at most 8), used by `vali` only as
+  a non-authoritative availability hint.
+
+The v7 storage report (`emit_pools`) remains off unless explicitly enabled.
+
+**Rollback compatibility rule (`v2026.10.26`):** `v2026.10.26` uses
+`deny_unknown_fields` on `[heartbeat]` and refuses to start if `config.toml`
+contains `emit_host_software`, `emit_guest_firmwares`, or
+`guest_firmware_globs` — even set to `false`. Leave all three keys **unset**
+in `config.toml` (the Ansible play's default) for as long as a host may still
+roll back to `v2026.10.26`. During that rollback window, the only switch
+parsed by both `v2026.10.26` and newer releases that disables v8/v9 is
+`schema_agent_version = false` (which drops the heartbeat back to v5 and
+also stops reporting `agent_version`). Once `vali` has pushed a
+`policy_version = 2` `net-policy` order or placed a sandbox VM on a host, do
+not manually downgrade that host to `v2026.10.26` (which predates `net-policy`
+v2 state reconciliation and sandbox vsock/bridge isolation).
+
 ---
 
 ## 4b. Auto-update
@@ -1118,7 +1148,7 @@ is the last line of the output and is logged by the process you ran. With
 `kubectl exec` that output only exists in your session, so keep it.
 `--clear` puts the miner back on the flat fallback.
 
-### External miners: approval
+### Miner approval
 
 When vali runs with `VALI_MINER_APPROVAL_REQUIRED=true`, a miner first
 seen on chain is **pending approval**: it heartbeats and reports as usual,

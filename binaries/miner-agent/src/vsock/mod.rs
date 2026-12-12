@@ -110,6 +110,10 @@ pub async fn handle_guest_conn<S>(
 ) where
     S: AsyncRead + Unpin,
 {
+    if allocator.is_sandbox_cid(src_cid) {
+        log_listener("rejected", "sandbox-cid");
+        return;
+    }
     let peer = match allocator.owner_of(src_cid) {
         Ok(CidOwner::Verified(vm_id)) => GuestPeer {
             cid: src_cid,
@@ -210,6 +214,11 @@ pub async fn run_vsock_listener(
                     }
                 };
                 let src_cid = addr.cid();
+                if allocator.is_sandbox_cid(src_cid) {
+                    log_listener("rejected", "sandbox-cid");
+                    drop(stream);
+                    continue;
+                }
                 // Only a booted guest dials this port (the telemetry
                 // pusher, the keepalive) — never its initramfs. The
                 // guest-poweroff policy needs exactly that fact.
@@ -303,5 +312,35 @@ mod tests {
         drop(writer);
         // Resolves CID → vm_id and drains the one frame to clean EOF.
         handle_guest_conn(reader, cid, &allocator, &edge(), CancellationToken::new()).await;
+    }
+
+    #[tokio::test]
+    async fn sandbox_cid_is_rejected_on_5000_whether_unverified_or_verified() {
+        let allocator = Arc::new(CidAllocator::new());
+        let vm = VmId::new("sandbox-conn-1").unwrap();
+        let cid = allocator.allocate_for(&vm, true).unwrap();
+        assert!(allocator.is_sandbox_cid(cid));
+
+        // Unverified (mid-create) sandbox CID: rejected immediately without reading.
+        let (mut writer1, reader1) = tokio::io::duplex(4096);
+        write_frame(
+            &mut writer1,
+            &GuestFrame::new(EnvelopeKind::ServedReceipt, vec![3u8; 16]),
+        )
+        .await
+        .unwrap();
+        handle_guest_conn(reader1, cid, &allocator, &edge(), CancellationToken::new()).await;
+        // Writer side still sees the unread frame or closed peer; verify Verified state too.
+        assert!(allocator.mark_verified(&vm, cid).unwrap());
+        assert!(allocator.is_sandbox_cid(cid));
+
+        let (mut writer2, reader2) = tokio::io::duplex(4096);
+        write_frame(
+            &mut writer2,
+            &GuestFrame::new(EnvelopeKind::ServedReceipt, vec![3u8; 16]),
+        )
+        .await
+        .unwrap();
+        handle_guest_conn(reader2, cid, &allocator, &edge(), CancellationToken::new()).await;
     }
 }

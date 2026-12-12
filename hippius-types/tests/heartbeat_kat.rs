@@ -31,11 +31,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use ed25519_dalek::{Signer, SigningKey};
+use hippius_types::guest_firmware::GuestFirmware;
 use hippius_types::heartbeat::{
-    CapacityDeclaration, DiskDeclaration, HostHealthDeclaration, MinerHeartbeat,
-    SignedMinerHeartbeat, DOMAIN, SCHEMA_VERSION, SCHEMA_VERSION_AGENT_VERSION,
-    SCHEMA_VERSION_CAPACITY, SCHEMA_VERSION_DISK, SCHEMA_VERSION_HOST_HEALTH,
-    SCHEMA_VERSION_STORAGE,
+    CapacityDeclaration, DiskDeclaration, HostHealthDeclaration, HostSoftwareDeclaration,
+    MinerHeartbeat, SignedMinerHeartbeat, DOMAIN, SCHEMA_VERSION, SCHEMA_VERSION_AGENT_VERSION,
+    SCHEMA_VERSION_CAPACITY, SCHEMA_VERSION_DISK, SCHEMA_VERSION_GUEST_FIRMWARES,
+    SCHEMA_VERSION_HOST_HEALTH, SCHEMA_VERSION_HOST_SOFTWARE, SCHEMA_VERSION_STORAGE,
 };
 use hippius_types::storage_report::{
     DedicatedDiskReport, DedicatedDiskState, DiskPoolReport, PoolClass, PoolState, StorageReport,
@@ -99,6 +100,22 @@ fn v7_signed_vector_path() -> PathBuf {
     repo_root().join("test_vectors/heartbeat/signed_heartbeat_v7.cbor")
 }
 
+fn v8_body_vector_path() -> PathBuf {
+    repo_root().join("test_vectors/heartbeat/heartbeat_body_v8.cbor")
+}
+
+fn v8_signed_vector_path() -> PathBuf {
+    repo_root().join("test_vectors/heartbeat/signed_heartbeat_v8.cbor")
+}
+
+fn v9_body_vector_path() -> PathBuf {
+    repo_root().join("test_vectors/heartbeat/heartbeat_body_v9.cbor")
+}
+
+fn v9_signed_vector_path() -> PathBuf {
+    repo_root().join("test_vectors/heartbeat/signed_heartbeat_v9.cbor")
+}
+
 /// The pinned heartbeat — fixed inputs. DO NOT change without bumping
 /// `test_vectors` and regenerating the committed vectors.
 fn kat_heartbeat() -> MinerHeartbeat {
@@ -125,6 +142,8 @@ fn kat_heartbeat() -> MinerHeartbeat {
         host_health: HostHealthDeclaration::default(),
         agent_version: String::new(),
         storage: Default::default(),
+        host_software: HostSoftwareDeclaration::default(),
+        guest_firmwares: Vec::new(),
     }
 }
 
@@ -261,6 +280,62 @@ fn kat_heartbeat_v7() -> MinerHeartbeat {
         storage,
     );
     assert_eq!(hb.schema_version, SCHEMA_VERSION_STORAGE);
+    hb
+}
+
+/// The pinned `v8` heartbeat — the `v7` tuple plus the self-reported host
+/// software.
+fn kat_heartbeat_v8() -> MinerHeartbeat {
+    let v7 = kat_heartbeat_v7();
+    let hb = kat_heartbeat().with_host_software(
+        CapacityDeclaration {
+            cvm_cpu_budget: v7.cvm_cpu_budget,
+            cvm_memory_mb_budget: v7.cvm_memory_mb_budget,
+            asid_capacity: v7.asid_capacity,
+            asid_used: v7.asid_used,
+        },
+        v7.disk,
+        v7.host_health,
+        v7.agent_version,
+        v7.storage,
+        HostSoftwareDeclaration {
+            kernel_release: "6.8.0-147-generic".into(),
+            os: "Ubuntu 26.04 LTS".into(),
+            os_version_id: "26.04".into(),
+        },
+    );
+    assert_eq!(hb.schema_version, SCHEMA_VERSION_HOST_SOFTWARE);
+    hb
+}
+
+/// The pinned `v9` heartbeat — the `v8` tuple plus two advertised guest
+/// firmwares.
+fn kat_heartbeat_v9() -> MinerHeartbeat {
+    let v8 = kat_heartbeat_v8();
+    let hb = kat_heartbeat().with_guest_firmwares(
+        CapacityDeclaration {
+            cvm_cpu_budget: v8.cvm_cpu_budget,
+            cvm_memory_mb_budget: v8.cvm_memory_mb_budget,
+            asid_capacity: v8.asid_capacity,
+            asid_used: v8.asid_used,
+        },
+        v8.disk,
+        v8.host_health,
+        v8.agent_version,
+        v8.storage,
+        v8.host_software,
+        vec![
+            GuestFirmware {
+                path: "/var/lib/hippius-miner/ovmf-static-acpi.fd".into(),
+                sha256: "5f".repeat(32),
+            },
+            GuestFirmware {
+                path: "/var/lib/hippius-miner/ovmf.fd".into(),
+                sha256: "a1".repeat(32),
+            },
+        ],
+    );
+    assert_eq!(hb.schema_version, SCHEMA_VERSION_GUEST_FIRMWARES);
     hb
 }
 
@@ -514,6 +589,112 @@ fn v7_frozen_signed_vector_decodes_and_verifies() {
         StorageReport::from_entries(&entries).expect("decode the v7 storage report"),
         kat_heartbeat_v7().storage
     );
+}
+
+#[test]
+fn v8_heartbeat_body_kat_matches_the_frozen_vector() {
+    let produced = kat_heartbeat_v8().canonical().expect("encode v8 KAT body");
+    let expected = std::fs::read(v8_body_vector_path()).expect(
+        "test_vectors/heartbeat/heartbeat_body_v8.cbor missing — run \
+         `cargo test -p hippius-types --test heartbeat_kat \
+         regenerate_v8_vectors -- --ignored --exact`",
+    );
+    assert_eq!(
+        produced, expected,
+        "v8 heartbeat canonical-CBOR body changed"
+    );
+}
+
+#[test]
+fn v8_signed_heartbeat_kat_matches_the_frozen_vector() {
+    let produced = sign(kat_heartbeat_v8())
+        .canonical()
+        .expect("encode v8 KAT envelope");
+    let expected = std::fs::read(v8_signed_vector_path())
+        .expect("test_vectors/heartbeat/signed_heartbeat_v8.cbor missing");
+    assert_eq!(produced, expected, "v8 signed heartbeat envelope changed");
+}
+
+#[test]
+fn v8_frozen_signed_vector_decodes_and_verifies() {
+    let raw = std::fs::read(v8_signed_vector_path()).expect("read signed_heartbeat_v8.cbor");
+    let signed: SignedMinerHeartbeat =
+        ciborium::de::from_reader(raw.as_slice()).expect("decode the frozen v8 envelope");
+    assert_eq!(signed.body, kat_heartbeat_v8().canonical().unwrap());
+    let vk = SigningKey::from_bytes(&KAT_SEED).verifying_key();
+    let sig = ed25519_dalek::Signature::from_slice(&signed.sig).expect("sig is 64 bytes");
+    vk.verify_strict(&signed.body, &sig)
+        .expect("the frozen v8 KAT signature must verify under the test key");
+}
+
+#[test]
+fn v9_heartbeat_body_kat_matches_the_frozen_vector() {
+    let produced = kat_heartbeat_v9().canonical().expect("encode v9 KAT body");
+    let expected = std::fs::read(v9_body_vector_path()).expect(
+        "test_vectors/heartbeat/heartbeat_body_v9.cbor missing — run \
+         `cargo test -p hippius-types --test heartbeat_kat \
+         regenerate_v9_vectors -- --ignored --exact`",
+    );
+    assert_eq!(
+        produced, expected,
+        "v9 heartbeat canonical-CBOR body changed"
+    );
+}
+
+#[test]
+fn v9_signed_heartbeat_kat_matches_the_frozen_vector() {
+    let produced = sign(kat_heartbeat_v9())
+        .canonical()
+        .expect("encode v9 KAT envelope");
+    let expected = std::fs::read(v9_signed_vector_path())
+        .expect("test_vectors/heartbeat/signed_heartbeat_v9.cbor missing");
+    assert_eq!(produced, expected, "v9 signed heartbeat envelope changed");
+}
+
+#[test]
+fn v9_frozen_signed_vector_decodes_and_verifies() {
+    let raw = std::fs::read(v9_signed_vector_path()).expect("read signed_heartbeat_v9.cbor");
+    let signed: SignedMinerHeartbeat =
+        ciborium::de::from_reader(raw.as_slice()).expect("decode the frozen v9 envelope");
+    assert_eq!(signed.body, kat_heartbeat_v9().canonical().unwrap());
+    let vk = SigningKey::from_bytes(&KAT_SEED).verifying_key();
+    let sig = ed25519_dalek::Signature::from_slice(&signed.sig).expect("sig is 64 bytes");
+    vk.verify_strict(&signed.body, &sig)
+        .expect("the frozen v9 KAT signature must verify under the test key");
+}
+
+/// `v9` regeneration helper — writes ONLY the `v9` pair.
+///
+/// ```text
+/// cargo test -p hippius-types --test heartbeat_kat \
+///     regenerate_v9_vectors -- --ignored --exact
+/// ```
+#[test]
+#[ignore]
+fn regenerate_v9_vectors() {
+    let body = kat_heartbeat_v9().canonical().expect("encode v9 KAT body");
+    let signed = sign(kat_heartbeat_v9())
+        .canonical()
+        .expect("encode v9 KAT envelope");
+    std::fs::write(v9_body_vector_path(), &body).expect("write heartbeat_body_v9.cbor");
+    std::fs::write(v9_signed_vector_path(), &signed).expect("write signed_heartbeat_v9.cbor");
+}
+
+/// `v8` regeneration helper — writes ONLY the `v8` pair.
+///
+/// ```text
+/// cargo test -p hippius-types --test heartbeat_kat \
+///     regenerate_v8_vectors -- --ignored --exact
+/// ```
+#[test]
+#[ignore]
+fn regenerate_v8_vectors() {
+    let body = kat_heartbeat_v8().canonical().expect("encode v8 KAT body");
+    let signed = sign(kat_heartbeat_v8())
+        .canonical()
+        .expect("encode v8 KAT envelope");
+    std::fs::write(v8_body_vector_path(), &body).expect("write heartbeat_body_v8.cbor");
+    std::fs::write(v8_signed_vector_path(), &signed).expect("write signed_heartbeat_v8.cbor");
 }
 
 /// `v7` regeneration helper — writes ONLY the `v7` pair.

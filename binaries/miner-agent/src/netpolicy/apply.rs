@@ -146,11 +146,19 @@ impl NftRunner for NftCommand {
     async fn snapshot(&self) -> Result<String> {
         let mut out = String::new();
         // `-t` hides every set's elements, the meters' included; the
-        // exemption set is listed again on its own so an edit to it
-        // counts as drift.
-        let listings: [&[&str]; 3] = [
+        // static sets (`blocked_v4`, `smtp_allowed`) are listed again on
+        // their own so an out-of-band edit or flush counts as drift.
+        let listings: [&[&str]; 4] = [
             &["-s", "-t", "list", "table", "inet", INET_TABLE],
             &["-s", "-t", "list", "table", "bridge", BRIDGE_TABLE],
+            &[
+                "-s",
+                "list",
+                "set",
+                "inet",
+                INET_TABLE,
+                render::BLOCKED_V4_SET,
+            ],
             &[
                 "-s",
                 "list",
@@ -380,6 +388,57 @@ impl NetPolicyEnforcer {
         // too; anything but an explicit `local` is held to edge rules.
         if stored.policy.get("mode").and_then(|m| m.as_str()) == Some("local") {
             return Ok(());
+        }
+        let loaded = self
+            .loaded_sha
+            .lock()
+            .map_err(|_| MinerAgentError::NetPolicyStore("lock"))?;
+        if loaded.as_deref() == Some(stored.content_sha256.as_str()) {
+            Ok(())
+        } else {
+            Err(MinerAgentError::NetPolicyNotLoaded)
+        }
+    }
+
+    /// Strict launch latch for confidential sandbox VMs (`sandbox_bridge`):
+    /// unlike [`Self::check_launch`] (which leaves `mode=local` non-blocking
+    /// for standard tenant VMs), a sandbox launch requires a persisted v2
+    /// `local`/`drop` (or enforcing `edge`) policy whose exact
+    /// `content_sha256` is currently loaded in `nft` by this process. If a
+    /// reboot or `nft` error left rules unloaded, refuses fail-closed with
+    /// [`MinerAgentError::NetPolicyNotLoaded`].
+    pub fn check_sandbox_launch(&self) -> Result<()> {
+        let Some(stored) = self.store.current()? else {
+            return Err(MinerAgentError::NetPolicyNotLoaded);
+        };
+        let is_v2 = stored
+            .policy
+            .get("policy_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(2);
+        let mode = stored
+            .policy
+            .get("mode")
+            .and_then(serde_json::Value::as_str);
+        let drop_enforced = match mode {
+            Some("local") => {
+                stored
+                    .policy
+                    .get("local_action")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("drop")
+            }
+            Some("edge") => {
+                stored
+                    .policy
+                    .get("enforce")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            }
+            _ => false,
+        };
+        if !is_v2 || !drop_enforced {
+            return Err(MinerAgentError::NetPolicyNotLoaded);
         }
         let loaded = self
             .loaded_sha
@@ -690,7 +749,7 @@ mod tests {
         let applied = fx.nft.applied();
         assert_eq!(applied.len(), 1);
         // No hint: the lowest-metric default route.
-        assert!(applied[0].contains("oifname != { \"eno1\", \"virbr0\" }"));
+        assert!(applied[0].contains("oifname != \"eno1\""));
         assert!(applied[0].contains(&sha));
         assert_eq!(fx.ruleset_file().as_deref(), Some(applied[0].as_str()));
     }
@@ -790,11 +849,7 @@ mod tests {
         )
         .unwrap();
         assert!(enforcer.reconcile().await.unwrap());
-        assert!(fx
-            .nft
-            .live()
-            .unwrap()
-            .contains("oifname != { \"eno2\", \"virbr0\" }"));
+        assert!(fx.nft.live().unwrap().contains("oifname != \"eno2\""));
 
         // The boot file is rewritten if it went missing.
         std::fs::remove_file(fx.policy_dir().join(RULESET_FILE)).unwrap();
@@ -1108,5 +1163,41 @@ mod tests {
         std::fs::write(&path, "Iface\tDestination\n").unwrap();
         assert!(default_route_ifname(&path).is_err());
         assert!(default_route_ifname(&dir.path().join("missing")).is_err());
+    }
+
+    #[tokio::test]
+    async fn sandbox_launch_latch_requires_loaded_v2_drop_policy() {
+        use crate::orders::types::NetPolicyLocalAction;
+
+        let fx = Fixture::new();
+        let enforcer = fx.enforcer();
+        // No policy at all -> refused for sandboxes (even though allowed for tenants).
+        assert_eq!(
+            enforcer.check_sandbox_launch().unwrap_err().to_string(),
+            "net-policy-not-loaded"
+        );
+
+        // v1 count policy loaded -> still refused for sandboxes.
+        enforcer.accept(policy(1), NOW).await.unwrap();
+        assert_eq!(
+            enforcer.check_sandbox_launch().unwrap_err().to_string(),
+            "net-policy-not-loaded"
+        );
+
+        // v2 drop policy loaded -> admitted!
+        let mut v2_drop = policy(2);
+        v2_drop.policy_version = 2;
+        v2_drop.local_action = NetPolicyLocalAction::Drop;
+        enforcer.accept(v2_drop, NOW).await.unwrap();
+        enforcer.check_sandbox_launch().unwrap();
+
+        // Fresh restarted enforcer before `reconcile()` loads nft -> refused!
+        let restarted = fx.enforcer();
+        assert_eq!(
+            restarted.check_sandbox_launch().unwrap_err().to_string(),
+            "net-policy-not-loaded"
+        );
+        restarted.reconcile().await.unwrap();
+        restarted.check_sandbox_launch().unwrap();
     }
 }

@@ -208,10 +208,11 @@ pub const GUARDIAN_RECIPE_PATH: &str = "/v1/guardian/recipe";
 
 /// Status + body classes the guardian relay answers with ITSELF (never a
 /// guardian answer), on the same framing as the KBS relay:
-/// guest → host [`crate::kbs_vsock::KbsProxyRequest`] `{path, body}`,
-/// host → guest [`crate::kbs_vsock::KbsProxyResponse`] `{status, body}`,
+/// guest → host [`crate::kbs_vsock::KbsProxyRequest`] `{body, path}`,
+/// host → guest [`crate::kbs_vsock::KbsProxyResponse`] `{body, status}`,
 /// each a `u32` big-endian length-prefixed CBOR value, one exchange per
-/// connection.
+/// connection. During a mixed-version rollout the relay also accepts the
+/// exact legacy `{path, body}` request and mirrors `{status, body}` back.
 ///
 /// A local answer's `body` is one of these ASCII class strings. They are
 /// display / retry hints only: the relay is untrusted, so the guest keeps

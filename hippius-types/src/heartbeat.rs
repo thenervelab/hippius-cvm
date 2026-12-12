@@ -24,7 +24,7 @@
 //! field of the signed body, so a cross-scheme replay produces
 //! different bytes and fails verification.
 //!
-//! ## Schema (`v1` / `v2` / `v3` / `v4` / `v5` / `v6` / `v7`) — fixed, fail-closed
+//! ## Schema (`v1` through `v9`) — fixed, fail-closed
 //!
 //! Every field is mandatory. [`MinerHeartbeat::validate`] runs on both
 //! the encode and (caller-side) decode paths; [`canonical`] rejects a
@@ -44,6 +44,7 @@ use alloc::{
 };
 
 use crate::cbor::to_canonical_vec;
+use crate::guest_firmware::GuestFirmware;
 use crate::storage_report::StorageReport;
 use ciborium::value::Value;
 use serde::{Deserialize, Serialize};
@@ -149,6 +150,55 @@ pub const SCHEMA_VERSION_AGENT_VERSION: u8 = 6;
 /// before any miner emits it.
 pub const SCHEMA_VERSION_STORAGE: u8 = 7;
 
+/// The `schema_version` of a `v8` heartbeat — the full `v7` body PLUS the
+/// three [`HostSoftwareDeclaration`] text keys: `host_kernel_release` (the
+/// host's `uname -r`), `host_os` (`/etc/os-release` `PRETTY_NAME`) and
+/// `host_os_version_id` (`VERSION_ID`).
+///
+/// SELF-REPORTED and unverifiable: the host writes whatever it likes. vali
+/// records and displays them labelled as such, and never lets them reach
+/// scoring, placement, admission or pay.
+///
+/// `v8` is OPT-IN on the miner-agent; vali's verifier MUST accept it
+/// before any miner emits it.
+pub const SCHEMA_VERSION_HOST_SOFTWARE: u8 = 8;
+
+/// The `schema_version` of a `v9` heartbeat — the full `v8` body PLUS
+/// `guest_firmwares`: the guest firmware files (OVMF images) the miner
+/// holds, each `{path, sha256}`, at most
+/// [`MAX_GUEST_FIRMWARES`](crate::guest_firmware::MAX_GUEST_FIRMWARES),
+/// sorted by path. An empty list is a valid report.
+///
+/// A non-authoritative availability hint, never a security input
+/// (docs/design/guest-upgrade-firmware-target.md §7.2).
+///
+/// `v9` is OPT-IN on the miner-agent; vali's verifier MUST accept it
+/// before any miner emits it.
+pub const SCHEMA_VERSION_GUEST_FIRMWARES: u8 = 9;
+
+/// Hard upper bound on each `v8` host-software text, in bytes. Mirrors the
+/// vali columns (`max_length=128`).
+pub const MAX_HOST_SOFTWARE_LEN: usize = 128;
+
+/// `true` when `v` is a well-formed `v8` host-software text: at most
+/// [`MAX_HOST_SOFTWARE_LEN`] bytes of printable ASCII (`0x20..=0x7e`).
+/// Empty is allowed and means "the host could not read it".
+pub fn is_valid_host_software_text(v: &str) -> bool {
+    v.len() <= MAX_HOST_SOFTWARE_LEN && v.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// The `v8` form of a raw host string: surrounding whitespace trimmed,
+/// every character outside printable ASCII replaced by `?`, cut to
+/// [`MAX_HOST_SOFTWARE_LEN`] bytes. Its output always passes
+/// [`is_valid_host_software_text`].
+pub fn sanitize_host_software_text(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .take(MAX_HOST_SOFTWARE_LEN)
+        .collect()
+}
+
 /// Hard upper bound on the `v6` `agent_version` length, in bytes. Mirrors
 /// the vali `MinerCapacity.agent_version` column (`max_length=32`).
 pub const MAX_AGENT_VERSION_LEN: usize = 32;
@@ -203,6 +253,12 @@ pub enum HeartbeatError {
     AgentVersion,
     /// A `v7` storage report failed [`StorageReport::validate`].
     Storage,
+    /// A `v8` host-software text was longer than [`MAX_HOST_SOFTWARE_LEN`]
+    /// or outside printable ASCII.
+    HostSoftware,
+    /// A `v9` guest-firmware list failed
+    /// [`guest_firmware::validate`](crate::guest_firmware::validate).
+    GuestFirmwares,
 }
 
 impl core::fmt::Display for HeartbeatError {
@@ -224,6 +280,8 @@ impl HeartbeatError {
             HeartbeatError::Capacity => "heartbeat-capacity",
             HeartbeatError::AgentVersion => "heartbeat-agent-version",
             HeartbeatError::Storage => "heartbeat-storage",
+            HeartbeatError::HostSoftware => "heartbeat-host-software",
+            HeartbeatError::GuestFirmwares => "heartbeat-guest-firmwares",
         }
     }
 }
@@ -311,9 +369,17 @@ pub struct MinerHeartbeat {
     /// earlier body ([`validate`](Self::validate) rejects anything else
     /// there); in a `v6`/`v7` body it must pass [`is_valid_agent_version`].
     pub agent_version: String,
-    /// `v7`-only storage report. Default (= absent) in every earlier body
+    /// `v7`/`v8` storage report. Default (= absent) in every earlier body
     /// ([`validate`](Self::validate) rejects anything else there).
     pub storage: StorageReport,
+    /// `v8`/`v9` self-reported host kernel and OS. Default (= absent) in
+    /// every earlier body ([`validate`](Self::validate) rejects anything
+    /// else there).
+    pub host_software: HostSoftwareDeclaration,
+    /// `v9`-only guest firmwares the miner advertises. Empty in every
+    /// earlier body ([`validate`](Self::validate) rejects anything else
+    /// there); in a `v9` body, empty is a valid report.
+    pub guest_firmwares: Vec<GuestFirmware>,
 }
 
 impl MinerHeartbeat {
@@ -325,8 +391,9 @@ impl MinerHeartbeat {
         // baseline), `v2` (the 11-field graceful-exit-flag form), `v3`
         // (`v2` + the four capacity declarations), `v4` (`v3` + the four
         // disk declarations), `v5` (`v4` + the four host-health fields)
-        // `v6` (`v5` + `agent_version`) and `v7` (`v6` + the storage
-        // report). Any other value fails closed.
+        // `v6` (`v5` + `agent_version`), `v7` (`v6` + the storage
+        // report), `v8` (`v7` + the host software) and `v9` (`v8` + the
+        // guest firmwares). Any other value fails closed.
         if self.schema_version != SCHEMA_VERSION
             && self.schema_version != SCHEMA_VERSION_GRACEFUL_EXIT
             && self.schema_version != SCHEMA_VERSION_CAPACITY
@@ -334,6 +401,8 @@ impl MinerHeartbeat {
             && self.schema_version != SCHEMA_VERSION_HOST_HEALTH
             && self.schema_version != SCHEMA_VERSION_AGENT_VERSION
             && self.schema_version != SCHEMA_VERSION_STORAGE
+            && self.schema_version != SCHEMA_VERSION_HOST_SOFTWARE
+            && self.schema_version != SCHEMA_VERSION_GUEST_FIRMWARES
         {
             return Err(HeartbeatError::SchemaVersion);
         }
@@ -368,13 +437,28 @@ impl MinerHeartbeat {
         } else if !self.agent_version.is_empty() {
             return Err(HeartbeatError::SchemaVersion);
         }
-        // …and the storage report is `v7`-only, where it is mandatory and
-        // well-formed.
-        if self.schema_version == SCHEMA_VERSION_STORAGE {
+        // …the storage report is `v7`/`v8`-only, where it is mandatory and
+        // well-formed…
+        if self.carries_storage_keys() {
             self.storage
                 .validate()
                 .map_err(|_| HeartbeatError::Storage)?;
         } else if self.storage != StorageReport::default() {
+            return Err(HeartbeatError::SchemaVersion);
+        }
+        // …the host software is `v8`/`v9`-only, bounded printable ASCII…
+        if self.carries_host_software_keys() {
+            if !self.host_software.is_valid() {
+                return Err(HeartbeatError::HostSoftware);
+            }
+        } else if self.host_software != HostSoftwareDeclaration::default() {
+            return Err(HeartbeatError::SchemaVersion);
+        }
+        // …and the guest firmwares are `v9`-only.
+        if self.schema_version == SCHEMA_VERSION_GUEST_FIRMWARES {
+            crate::guest_firmware::validate(&self.guest_firmwares)
+                .map_err(|_| HeartbeatError::GuestFirmwares)?;
+        } else if !self.guest_firmwares.is_empty() {
             return Err(HeartbeatError::SchemaVersion);
         }
         // A known ASID capacity bounds the in-use count. (`capacity == 0`
@@ -419,8 +503,20 @@ impl MinerHeartbeat {
     /// `true` for the versions whose canonical map carries
     /// `agent_version` (`v6` and its superset `v7`).
     fn carries_agent_version_key(&self) -> bool {
-        self.schema_version == SCHEMA_VERSION_AGENT_VERSION
-            || self.schema_version == SCHEMA_VERSION_STORAGE
+        self.schema_version == SCHEMA_VERSION_AGENT_VERSION || self.carries_storage_keys()
+    }
+
+    /// `true` for the versions whose canonical map carries the storage
+    /// report (`v7` and its supersets `v8` and `v9`).
+    fn carries_storage_keys(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION_STORAGE || self.carries_host_software_keys()
+    }
+
+    /// `true` for the versions whose canonical map carries the three
+    /// host-software texts (`v8` and its superset `v9`).
+    fn carries_host_software_keys(&self) -> bool {
+        self.schema_version == SCHEMA_VERSION_HOST_SOFTWARE
+            || self.schema_version == SCHEMA_VERSION_GUEST_FIRMWARES
     }
 
     /// `true` when any `v3`-only capacity field is non-zero.
@@ -450,8 +546,9 @@ impl MinerHeartbeat {
         // shared field's encoding between the two versions. `v3` is the
         // `v2` map plus the four capacity keys (the encoder sorts them in),
         // `v4` is the `v3` map plus the four disk keys, `v5` is the `v4`
-        // map plus the four host-health keys, and `v6` is the `v5` map plus
-        // `agent_version`.
+        // map plus the four host-health keys, `v6` is the `v5` map plus
+        // `agent_version`, `v7` adds the storage report, `v8` the three
+        // host-software texts and `v9` the guest-firmware list.
         let mut entries = vec![
             (
                 Value::Text("cpu_load_1m_centi".into()),
@@ -531,11 +628,33 @@ impl MinerHeartbeat {
                 Value::Text(self.agent_version.clone()),
             ));
         }
-        if self.schema_version == SCHEMA_VERSION_STORAGE {
+        if self.carries_storage_keys() {
             entries.extend(
                 self.storage
                     .to_entries()
                     .map_err(|_| HeartbeatError::Storage)?,
+            );
+        }
+        if self.carries_host_software_keys() {
+            entries.extend([
+                (
+                    Value::Text("host_kernel_release".into()),
+                    Value::Text(self.host_software.kernel_release.clone()),
+                ),
+                (
+                    Value::Text("host_os".into()),
+                    Value::Text(self.host_software.os.clone()),
+                ),
+                (
+                    Value::Text("host_os_version_id".into()),
+                    Value::Text(self.host_software.os_version_id.clone()),
+                ),
+            ]);
+        }
+        if self.schema_version == SCHEMA_VERSION_GUEST_FIRMWARES {
+            entries.push(
+                crate::guest_firmware::to_entry(&self.guest_firmwares)
+                    .map_err(|_| HeartbeatError::GuestFirmwares)?,
             );
         }
         entries.extend([
@@ -619,6 +738,8 @@ impl MinerHeartbeat {
             host_health: HostHealthDeclaration::default(),
             agent_version: String::new(),
             storage: StorageReport::default(),
+            host_software: HostSoftwareDeclaration::default(),
+            guest_firmwares: Vec::new(),
         }
     }
 
@@ -695,6 +816,54 @@ impl MinerHeartbeat {
         hb.storage = storage;
         hb
     }
+
+    /// Upgrade an ordinary (`v1`) heartbeat to `v8`: everything `v7`
+    /// carries plus the self-reported host software. Every other field is
+    /// preserved, like [`with_capacity`](Self::with_capacity). A malformed
+    /// text is caught by [`validate`](Self::validate), not here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_host_software(
+        self,
+        capacity: CapacityDeclaration,
+        disk: DiskDeclaration,
+        host_health: HostHealthDeclaration,
+        agent_version: String,
+        storage: StorageReport,
+        host_software: HostSoftwareDeclaration,
+    ) -> Self {
+        let mut hb = self.with_storage(capacity, disk, host_health, agent_version, storage);
+        hb.schema_version = SCHEMA_VERSION_HOST_SOFTWARE;
+        hb.host_software = host_software;
+        hb
+    }
+
+    /// Upgrade an ordinary (`v1`) heartbeat to `v9`: everything `v8`
+    /// carries plus the guest firmwares the miner advertises. Every other
+    /// field is preserved, like [`with_capacity`](Self::with_capacity). A
+    /// malformed list is caught by [`validate`](Self::validate), not here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_guest_firmwares(
+        self,
+        capacity: CapacityDeclaration,
+        disk: DiskDeclaration,
+        host_health: HostHealthDeclaration,
+        agent_version: String,
+        storage: StorageReport,
+        host_software: HostSoftwareDeclaration,
+        guest_firmwares: Vec<GuestFirmware>,
+    ) -> Self {
+        let mut hb = self.with_host_software(
+            capacity,
+            disk,
+            host_health,
+            agent_version,
+            storage,
+            host_software,
+        );
+        hb.schema_version = SCHEMA_VERSION_GUEST_FIRMWARES;
+        hb.guest_firmwares = guest_firmwares;
+        hb
+    }
 }
 
 /// The four `v3` capacity declarations, as the miner-agent reads them.
@@ -750,6 +919,29 @@ pub struct HostHealthDeclaration {
     /// Kernel `DF_FLUSH failed` lines since boot. Non-zero = the host
     /// refuses every new SNP guest until it reboots.
     pub df_flush_failures: u32,
+}
+
+/// The three `v8` host-software texts. Self-reported by the host, never
+/// verified: vali displays them labelled as such and decides nothing on
+/// them. Empty in any field = the host could not read it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostSoftwareDeclaration {
+    /// The running kernel's release (`uname -r`,
+    /// `/proc/sys/kernel/osrelease`).
+    pub kernel_release: String,
+    /// `/etc/os-release` `PRETTY_NAME`.
+    pub os: String,
+    /// `/etc/os-release` `VERSION_ID`.
+    pub os_version_id: String,
+}
+
+impl HostSoftwareDeclaration {
+    /// `true` when every field passes [`is_valid_host_software_text`].
+    pub fn is_valid(&self) -> bool {
+        is_valid_host_software_text(&self.kernel_release)
+            && is_valid_host_software_text(&self.os)
+            && is_valid_host_software_text(&self.os_version_id)
+    }
 }
 
 /// Signed heartbeat envelope.
@@ -860,6 +1052,8 @@ mod tests {
             host_health: HostHealthDeclaration::default(),
             agent_version: String::new(),
             storage: StorageReport::default(),
+            host_software: HostSoftwareDeclaration::default(),
+            guest_firmwares: Vec::new(),
         }
     }
 
@@ -1427,6 +1621,269 @@ mod tests {
         assert_ne!(base, hb.canonical().unwrap());
     }
 
+    fn host_software() -> HostSoftwareDeclaration {
+        HostSoftwareDeclaration {
+            kernel_release: "6.8.0-147-generic".into(),
+            os: "Ubuntu 24.04.3 LTS".into(),
+            os_version_id: "24.04".into(),
+        }
+    }
+
+    fn v8() -> MinerHeartbeat {
+        sample().with_host_software(
+            capacity(),
+            disk(),
+            host_health(),
+            "v0.42.1".into(),
+            storage(),
+            host_software(),
+        )
+    }
+
+    #[test]
+    fn v8_canonical_is_v7_plus_three_host_software_keys() {
+        let hb = v8();
+        assert_eq!(hb.schema_version, SCHEMA_VERSION_HOST_SOFTWARE);
+        let bytes = hb.canonical().unwrap();
+        assert_canonical(&bytes).unwrap();
+        let v7_keys = canonical_keys(&v7().canonical().unwrap());
+        let v8_keys = canonical_keys(&bytes);
+        assert_eq!(v8_keys.len(), 30);
+        let stripped: Vec<String> = v8_keys
+            .into_iter()
+            .filter(|k| {
+                !["host_kernel_release", "host_os", "host_os_version_id"].contains(&k.as_str())
+            })
+            .collect();
+        assert_eq!(stripped, v7_keys, "v8 must not move a v7 key");
+    }
+
+    #[test]
+    fn v8_accepts_empty_and_full_length_printable_texts() {
+        let mut hb = v8();
+        hb.host_software = HostSoftwareDeclaration::default();
+        assert!(hb.validate().is_ok(), "empty = unknown");
+        let mut hb = v8();
+        hb.host_software.os = "~".repeat(MAX_HOST_SOFTWARE_LEN);
+        hb.host_software.kernel_release = " !#/:@[`{".into();
+        assert!(hb.validate().is_ok());
+    }
+
+    #[test]
+    fn v8_rejects_long_or_non_printable_texts() {
+        let long = "x".repeat(MAX_HOST_SOFTWARE_LEN + 1);
+        let setters: &[fn(&mut HostSoftwareDeclaration, &str)] = &[
+            |h, v| h.kernel_release = v.into(),
+            |h, v| h.os = v.into(),
+            |h, v| h.os_version_id = v.into(),
+        ];
+        for set in setters {
+            for bad in [long.as_str(), "6.8\n", "a\tb", "é", "\u{7f}", "\u{0}"] {
+                let mut hb = v8();
+                set(&mut hb.host_software, bad);
+                assert_eq!(hb.validate(), Err(HeartbeatError::HostSoftware), "{bad:?}");
+                assert!(hb.canonical().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn v8_still_requires_the_v7_storage_report() {
+        let mut hb = v8();
+        hb.storage.disk_pools.clear();
+        assert_eq!(hb.validate(), Err(HeartbeatError::Storage));
+    }
+
+    #[test]
+    fn only_v8_may_carry_host_software() {
+        for mut hb in [
+            sample(),
+            MinerHeartbeat::graceful_exit("m".into(), 1, 1, 0, 0, 0, 0, 0),
+            sample().with_capacity(capacity()),
+            sample().with_host_health(capacity(), disk(), host_health()),
+            v6(),
+            v7(),
+        ] {
+            hb.host_software.kernel_release = "6.8.0".into();
+            assert_eq!(hb.validate(), Err(HeartbeatError::SchemaVersion));
+        }
+    }
+
+    #[test]
+    fn the_host_software_is_signed() {
+        let base = v8().canonical().unwrap();
+        let mutate: &[fn(&mut HostSoftwareDeclaration)] = &[
+            |h| h.kernel_release.push('x'),
+            |h| h.os.push('x'),
+            |h| h.os_version_id.push('x'),
+        ];
+        for m in mutate {
+            let mut hb = v8();
+            m(&mut hb.host_software);
+            assert_ne!(
+                base,
+                hb.canonical().unwrap(),
+                "a field escaped the signature"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_trims_replaces_and_truncates() {
+        assert_eq!(
+            sanitize_host_software_text("  6.8.0-147-generic\n"),
+            "6.8.0-147-generic"
+        );
+        assert_eq!(
+            sanitize_host_software_text("Ubuntu\t26.04 \u{1b}[31m"),
+            "Ubuntu?26.04 ?[31m"
+        );
+        assert_eq!(
+            sanitize_host_software_text("Debian GNU/Linux café"),
+            "Debian GNU/Linux caf?"
+        );
+        assert_eq!(sanitize_host_software_text(""), "");
+        let long = "é".repeat(MAX_HOST_SOFTWARE_LEN * 2);
+        let cut = sanitize_host_software_text(&long);
+        assert_eq!(cut.len(), MAX_HOST_SOFTWARE_LEN);
+        for raw in ["\u{0}\u{7f}x", &long, "a\r\nb", "ok"] {
+            assert!(is_valid_host_software_text(&sanitize_host_software_text(
+                raw
+            )));
+        }
+    }
+
+    fn firmwares() -> Vec<GuestFirmware> {
+        vec![
+            GuestFirmware {
+                path: "/var/lib/hippius-miner/ovmf-static-acpi.fd".into(),
+                sha256: "0f".repeat(32),
+            },
+            GuestFirmware {
+                path: "/var/lib/hippius-miner/ovmf.fd".into(),
+                sha256: "ab".repeat(32),
+            },
+        ]
+    }
+
+    fn v9() -> MinerHeartbeat {
+        sample().with_guest_firmwares(
+            capacity(),
+            disk(),
+            host_health(),
+            "v0.42.1".into(),
+            storage(),
+            host_software(),
+            firmwares(),
+        )
+    }
+
+    #[test]
+    fn v9_canonical_is_v8_plus_guest_firmwares() {
+        let hb = v9();
+        assert_eq!(hb.schema_version, SCHEMA_VERSION_GUEST_FIRMWARES);
+        let bytes = hb.canonical().unwrap();
+        assert_canonical(&bytes).unwrap();
+        let v8_keys = canonical_keys(&v8().canonical().unwrap());
+        let v9_keys = canonical_keys(&bytes);
+        assert_eq!(v9_keys.len(), 31);
+        let stripped: Vec<String> = v9_keys
+            .into_iter()
+            .filter(|k| k != "guest_firmwares")
+            .collect();
+        assert_eq!(stripped, v8_keys, "v9 must not move a v8 key");
+    }
+
+    #[test]
+    fn v9_with_no_firmware_still_carries_the_key() {
+        let mut hb = v9();
+        hb.guest_firmwares.clear();
+        assert!(hb.validate().is_ok(), "an empty list is a valid v9 report");
+        assert!(canonical_keys(&hb.canonical().unwrap()).contains(&"guest_firmwares".into()));
+    }
+
+    #[test]
+    fn v9_caps_the_list_at_eight() {
+        let entry = |i: usize| GuestFirmware {
+            path: format!("/var/lib/hippius-miner/ovmf-{i}.fd"),
+            sha256: "ab".repeat(32),
+        };
+        let mut hb = v9();
+        hb.guest_firmwares = (0..crate::guest_firmware::MAX_GUEST_FIRMWARES)
+            .map(entry)
+            .collect();
+        assert!(hb.canonical().is_ok());
+        hb.guest_firmwares.push(entry(9));
+        assert_eq!(hb.validate(), Err(HeartbeatError::GuestFirmwares));
+        assert!(hb.canonical().is_err());
+    }
+
+    #[test]
+    fn v9_rejects_a_malformed_list() {
+        let mutate: &[fn(&mut Vec<GuestFirmware>)] = &[
+            |l| l.reverse(),
+            |l| l[1].path = l[0].path.clone(),
+            |l| l[0].path = "relative.fd".into(),
+            |l| l[0].path = "/var/../etc/shadow".into(),
+            |l| l[0].sha256 = "AB".repeat(32),
+            |l| {
+                l[0].sha256.pop();
+            },
+        ];
+        for m in mutate {
+            let mut hb = v9();
+            m(&mut hb.guest_firmwares);
+            assert_eq!(hb.validate(), Err(HeartbeatError::GuestFirmwares));
+        }
+    }
+
+    #[test]
+    fn v9_keeps_the_v8_and_v7_gates() {
+        let mut hb = v9();
+        hb.host_software.os = "a\u{7}".into();
+        assert_eq!(hb.validate(), Err(HeartbeatError::HostSoftware));
+        let mut hb = v9();
+        hb.storage.disk_pools.clear();
+        assert_eq!(hb.validate(), Err(HeartbeatError::Storage));
+    }
+
+    #[test]
+    fn only_v9_may_carry_guest_firmwares() {
+        for mut hb in [
+            sample(),
+            MinerHeartbeat::graceful_exit("m".into(), 1, 1, 0, 0, 0, 0, 0),
+            sample().with_capacity(capacity()),
+            v6(),
+            v7(),
+            v8(),
+        ] {
+            hb.guest_firmwares = firmwares();
+            assert_eq!(hb.validate(), Err(HeartbeatError::SchemaVersion));
+        }
+    }
+
+    #[test]
+    fn the_guest_firmwares_are_signed() {
+        let base = v9().canonical().unwrap();
+        let mutate: &[fn(&mut Vec<GuestFirmware>)] = &[
+            |l| l[0].path.push('x'),
+            |l| l[1].sha256 = "cd".repeat(32),
+            |l| {
+                l.pop();
+            },
+            |l| l.clear(),
+        ];
+        for m in mutate {
+            let mut hb = v9();
+            m(&mut hb.guest_firmwares);
+            assert_ne!(
+                base,
+                hb.canonical().unwrap(),
+                "a firmware escaped the signature"
+            );
+        }
+    }
+
     #[test]
     fn v6_accepts_the_dev_fallback_and_the_full_charset() {
         for tag in ["dev", "v1.2.3", "miner-agent_2026.10-rc.1", "A"] {
@@ -1509,9 +1966,9 @@ mod tests {
 
     #[test]
     fn wrong_schema_version_rejected() {
-        // An UNKNOWN version (not 1 through 7) still fails closed.
+        // An UNKNOWN version (not 1 through 9) still fails closed.
         let mut hb = sample();
-        hb.schema_version = 8;
+        hb.schema_version = 10;
         assert_eq!(hb.validate(), Err(HeartbeatError::SchemaVersion));
         assert!(hb.canonical().is_err());
     }
@@ -1660,6 +2117,9 @@ mod tests {
             (HeartbeatError::Encode, "heartbeat-encode"),
             (HeartbeatError::Capacity, "heartbeat-capacity"),
             (HeartbeatError::AgentVersion, "heartbeat-agent-version"),
+            (HeartbeatError::Storage, "heartbeat-storage"),
+            (HeartbeatError::HostSoftware, "heartbeat-host-software"),
+            (HeartbeatError::GuestFirmwares, "heartbeat-guest-firmwares"),
         ] {
             assert_eq!(err.as_str(), class);
             assert_eq!(err.to_string(), class);

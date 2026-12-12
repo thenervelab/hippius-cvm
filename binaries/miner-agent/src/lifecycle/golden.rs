@@ -58,20 +58,28 @@ const CMDLINE_LUKS_HEADER: &str = "hippius.luks_header_sha256";
 /// Whitespace-delimited `key=` presence check on a cmdline string.
 /// Matches only a full `key=` token (never a suffix of another token).
 fn cmdline_has_key(cmdline: &str, key: &str) -> bool {
+    cmdline_count_key(cmdline, key) > 0
+}
+
+/// Count whitespace-delimited `key=` tokens on a cmdline string (`L3`).
+fn cmdline_count_key(cmdline: &str, key: &str) -> usize {
     let prefix = format!("{key}=");
     cmdline
         .split_whitespace()
-        .any(|tok| tok.starts_with(&prefix))
+        .filter(|tok| tok.starts_with(&prefix))
+        .count()
 }
 
 /// Is this launch order a GOLDEN-mode boot?
 ///
-/// golden ⇔ `dm-verity.root=` PRESENT and `hippius.luks_header_sha256=`
-/// ABSENT. Both conditions required (fail-closed on a half-formed
-/// cmdline). The cmdline is SNP-measured, so this decision is
-/// tamper-evident.
+/// golden ⇔ `dm-verity.root=` PRESENT **exactly once** (`> 1` fails closed,
+/// matching `agent-initramfs` and `hippius-golden-overlay.sh`) and
+/// `hippius.luks_header_sha256=` ABSENT. Both conditions required (fail-closed
+/// on a half-formed or duplicate-token cmdline). The cmdline is SNP-measured,
+/// so this decision is tamper-evident.
 pub fn is_golden_cmdline(cmdline: &str) -> bool {
-    cmdline_has_key(cmdline, CMDLINE_VERITY_ROOT) && !cmdline_has_key(cmdline, CMDLINE_LUKS_HEADER)
+    cmdline_count_key(cmdline, CMDLINE_VERITY_ROOT) == 1
+        && !cmdline_has_key(cmdline, CMDLINE_LUKS_HEADER)
 }
 
 /// The pool root of a per-VM overlay path (`<root>/overlay/<vm>.img`, the
@@ -230,6 +238,17 @@ mod tests {
         // the LUKS-header gate must NOT be treated as golden.
         let hostile = format!("ro dm-verity.root={HASH64} hippius.luks_header_sha256={HASH64}");
         assert!(!is_golden_cmdline(&hostile));
+    }
+
+    #[test]
+    fn duplicate_verity_root_fails_closed_not_golden() {
+        let dup_same =
+            format!("ro dm-verity.root={HASH64} dm-verity.root={HASH64} boot=hippius-golden");
+        assert!(!is_golden_cmdline(&dup_same));
+        let other = "b".repeat(64);
+        let dup_diff =
+            format!("ro dm-verity.root={HASH64} dm-verity.root={other} boot=hippius-golden");
+        assert!(!is_golden_cmdline(&dup_diff));
     }
 
     #[test]

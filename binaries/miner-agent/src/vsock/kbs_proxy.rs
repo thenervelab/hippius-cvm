@@ -67,6 +67,35 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::peer::CidAllocator;
 use super::vm_progress::VmProgressSink;
 
+/// Outer-envelope representation retained for one mixed-version rollout.
+/// Only the pre-existing allow-listed routes may use the legacy form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyWireRepresentation {
+    Canonical,
+    Legacy,
+}
+
+pub(super) fn decode_request(
+    bytes: &[u8],
+) -> Result<(KbsProxyRequest, ProxyWireRepresentation), ()> {
+    if let Ok(req) = KbsProxyRequest::decode(bytes) {
+        return Ok((req, ProxyWireRepresentation::Canonical));
+    }
+    KbsProxyRequest::decode_legacy(bytes)
+        .map(|req| (req, ProxyWireRepresentation::Legacy))
+        .map_err(|_| ())
+}
+
+pub(super) fn encode_response(
+    response: &KbsProxyResponse,
+    representation: ProxyWireRepresentation,
+) -> Result<Vec<u8>, ()> {
+    match representation {
+        ProxyWireRepresentation::Canonical => response.encode().map_err(|_| ()),
+        ProxyWireRepresentation::Legacy => response.encode_legacy().map_err(|_| ()),
+    }
+}
+
 /// An HTTP backend the proxy forwards a guest request to (the KBS, or
 /// vali's lifecycle ingress). A trait so tests inject a stub and the
 /// listener stays off the network.
@@ -332,9 +361,28 @@ impl KbsBackend for ReqwestKbsBackend {
 /// `tokio::io::duplex` without a real VsockStream. `src_cid` must already
 /// be validated by the caller.
 pub async fn handle_kbs_proxy_conn<S>(
+    stream: S,
+    backends: &ProxyBackends,
+    vm_id: Option<&str>,
+) -> KbsProxyOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_kbs_proxy_conn_for_cid(stream, backends, vm_id, 0, None).await
+}
+
+/// [`handle_kbs_proxy_conn`] with per-CID sandbox lockdown (`MED-2`):
+/// for sandbox CIDs (`Verified` or `Unverified`), rejects custody /
+/// keepalive / Agent Core paths, leaves `/v1/lifecycle/stopped` open to
+/// `vali`, and seals KBS boot-release paths permanently as soon as
+/// `/v1/kbs/volume-stamp/confirm` completes or `45s` after
+/// `/v1/kbs/release` returns `2xx`.
+pub async fn handle_kbs_proxy_conn_for_cid<S>(
     mut stream: S,
     backends: &ProxyBackends,
     vm_id: Option<&str>,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
 ) -> KbsProxyOutcome
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -343,29 +391,64 @@ where
         Ok(bytes) => bytes,
         Err(class) => return KbsProxyOutcome::Refused(class),
     };
-    let req: KbsProxyRequest = match ciborium::de::from_reader(&req[..]) {
-        Ok(r) => r,
-        Err(_) => return KbsProxyOutcome::Refused("decode"),
+    let (req, representation) = match decode_request(&req) {
+        Ok(decoded) => decoded,
+        Err(()) => return KbsProxyOutcome::Refused("decode"),
     };
-    if !is_allowed_path(&req.path) {
+    if !is_allowed_path(&req.path) && !is_agentcore_path(&req.path) {
         return KbsProxyOutcome::Refused("path-forbidden");
+    }
+    // Agent Core shipped after the canonical cutover: never let the legacy
+    // compatibility path silently downgrade its external client contract.
+    if representation == ProxyWireRepresentation::Legacy && is_agentcore_path(&req.path) {
+        return refuse_legacy_agentcore(&mut stream).await;
+    }
+    let is_sandbox = allocator.is_some_and(|a| a.is_sandbox_cid(src_cid));
+    if is_sandbox && !is_lifecycle_path(&req.path) {
+        let (component, _query) = split_query(&req.path);
+        let is_boot_release_path = matches!(
+            component,
+            hippius_types::kbs_vsock::KBS_NONCE_PATH
+                | hippius_types::kbs_vsock::KBS_RELEASE_PATH
+                | hippius_types::kbs_vsock::KBS_VOLUME_STAMP_CONFIRM_PATH
+        );
+        if !is_boot_release_path || is_custody_path(&req.path) || is_agentcore_path(&req.path) {
+            return refuse_sandbox_kbs(&mut stream, "sandbox-path-forbidden", representation).await;
+        }
+        if allocator.is_some_and(|a| !a.sandbox_kbs_allowed(src_cid, Instant::now())) {
+            return refuse_sandbox_kbs(&mut stream, "sandbox-kbs-sealed", representation).await;
+        }
     }
     // Custody paths: gated and rate-limited, and ANSWERED locally when
     // refused (the daemon needs a definite non-200, not a hang-up).
     let custody_path = custody_path_component(&req.path);
     if let Some(path) = custody_path {
         let Some(gate) = backends.custody.as_deref() else {
-            return answer_locally(&mut stream, path, 503, retry_reason::DISABLED).await;
+            return answer_locally(
+                &mut stream,
+                path,
+                503,
+                retry_reason::DISABLED,
+                representation,
+            )
+            .await;
         };
         // Custody is per-VM state: a CID the agent cannot attribute (held
         // on an unconfirmed re-adoption record) gets a retryable answer,
         // never a shared bucket. The daemon retries; once the CID is
         // verified it is attributed.
         let Some(vm_id) = vm_id else {
-            return answer_locally(&mut stream, path, 503, retry_reason::UNAVAILABLE).await;
+            return answer_locally(
+                &mut stream,
+                path,
+                503,
+                retry_reason::UNAVAILABLE,
+                representation,
+            )
+            .await;
         };
         if !gate.try_acquire(vm_id, Instant::now()) {
-            return answer_locally(&mut stream, path, 429, "rate-limited").await;
+            return answer_locally(&mut stream, path, 429, "rate-limited", representation).await;
         }
     }
     // Route by path: the stopped-ack ingress goes to vali, everything
@@ -382,17 +465,37 @@ where
     } else {
         backends.kbs.as_ref()
     };
+    let (req_component, _query) = hippius_types::kbs_vsock::split_query(&req.path);
     // Recognise the §21 KEK-release endpoint SPECIFICALLY (not the nonce
     // pre-flight, which also 200s) so only the actual key release fires a
     // milestone.
-    let is_kbs_release = {
-        let (component, _query) = hippius_types::kbs_vsock::split_query(&req.path);
-        component == hippius_types::kbs_vsock::KBS_RELEASE_PATH
-    };
+    let is_kbs_release = req_component == hippius_types::kbs_vsock::KBS_RELEASE_PATH;
+    let is_volume_stamp_confirm =
+        req_component == hippius_types::kbs_vsock::KBS_VOLUME_STAMP_CONFIRM_PATH;
     let (status, body) = match backend.post(&req.path, &req.body).await {
         Ok(pair) => pair,
-        Err(()) => return KbsProxyOutcome::Refused("kbs-transport"),
+        Err(()) => {
+            // `L4`: seal `:19266` permanently on a sandbox CID even if
+            // `/v1/kbs/volume-stamp/confirm` hits a KBS transport error, so no
+            // residual 45s fallback window remains open (the guest fails closed
+            // on `sandbox-*` confirm failure).
+            if is_sandbox && is_volume_stamp_confirm {
+                if let Some(alloc) = allocator {
+                    alloc.seal_sandbox_kbs(src_cid);
+                }
+            }
+            return KbsProxyOutcome::Refused("kbs-transport");
+        }
     };
+    if is_sandbox {
+        if let Some(alloc) = allocator {
+            if is_volume_stamp_confirm {
+                alloc.seal_sandbox_kbs(src_cid);
+            } else if is_kbs_release && (200..300).contains(&status) {
+                alloc.note_sandbox_kbs_release_ok(src_cid, Instant::now());
+            }
+        }
+    }
     // Display-only, fail-open, NON-blocking boot-progress side-channel:
     // a SUCCESSFUL KBS-release forward (`status=200` on the §21 release
     // path) means the KBS just released the LUKS KEK to this attested
@@ -417,18 +520,35 @@ where
         status,
         body: ByteBuf::from(body),
     };
-    let mut frame = Vec::new();
-    if ciborium::ser::into_writer(&resp, &mut frame).is_err() {
-        return KbsProxyOutcome::Refused("encode");
+    if let Err(class) = write_response(&mut stream, &resp, representation).await {
+        return KbsProxyOutcome::Refused(class);
     }
-    if write_framed(&mut stream, &frame).await.is_err() {
-        return KbsProxyOutcome::Refused("write");
-    }
-    let _ = stream.shutdown().await;
     match custody_path {
         Some(path) => KbsProxyOutcome::CustodyForwarded { path, status },
         None => KbsProxyOutcome::Forwarded { status },
     }
+}
+
+/// Agent Core (palier 1) KBS routes the in-guest agent reaches over this
+/// proxy: the attested-CSR challenge + sign, and the custody escrow. All
+/// three are attested end to end by the KBS (SNP report bound to the
+/// request in `REPORT_DATA`), so the relay adds no authority; it forwards
+/// opaque bytes like the release exchange. Kept HERE rather than in
+/// `hippius_types::kbs_vsock::ALLOWED_PATHS` on purpose: that crate is
+/// linked into the measured guest binaries, and a byte change there moves
+/// every tenant measurement. The agent is a separate guest binary with its
+/// own client, so only the host side needs to know these paths. Each route
+/// answers 404 on a KBS whose feature flag is off.
+pub const AGENTCORE_PATHS: &[&str] = &[
+    "/v1/kbs/attested-csr/challenge",
+    "/v1/kbs/attested-csr",
+    "/v1/kbs/custody/escrow",
+];
+
+/// `true` iff `path` (ignoring any `?query`) is an [`AGENTCORE_PATHS`] entry.
+pub fn is_agentcore_path(path: &str) -> bool {
+    let (component, _query) = split_query(path);
+    AGENTCORE_PATHS.contains(&component)
 }
 
 /// The `'static` custody path component `path` names, if any — lets the
@@ -441,6 +561,53 @@ fn custody_path_component(path: &str) -> Option<&'static str> {
     CUSTODY_PATHS.iter().copied().find(|p| *p == component)
 }
 
+async fn write_response<S>(
+    stream: &mut S,
+    response: &KbsProxyResponse,
+    representation: ProxyWireRepresentation,
+) -> Result<(), &'static str>
+where
+    S: AsyncWrite + Unpin,
+{
+    let frame = encode_response(response, representation).map_err(|()| "encode")?;
+    write_framed(stream, &frame).await?;
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
+/// Legacy Agent Core requests get an exact legacy refusal, never a forward
+/// or a canonical response an old external client might misinterpret.
+async fn refuse_legacy_agentcore<S>(stream: &mut S) -> KbsProxyOutcome
+where
+    S: AsyncWrite + Unpin,
+{
+    const CLASS: &str = "non-canonical-agentcore";
+    let response = KbsProxyResponse {
+        status: 400,
+        body: ByteBuf::from(CLASS.as_bytes().to_vec()),
+    };
+    match write_response(stream, &response, ProxyWireRepresentation::Legacy).await {
+        Ok(()) => KbsProxyOutcome::Refused(CLASS),
+        Err(class) => KbsProxyOutcome::Refused(class),
+    }
+}
+
+async fn refuse_sandbox_kbs<S>(
+    stream: &mut S,
+    class: &'static str,
+    representation: ProxyWireRepresentation,
+) -> KbsProxyOutcome
+where
+    S: AsyncWrite + Unpin,
+{
+    let response = KbsProxyResponse {
+        status: 403,
+        body: ByteBuf::from(class.as_bytes().to_vec()),
+    };
+    let _ = write_response(stream, &response, representation).await;
+    KbsProxyOutcome::Refused(class)
+}
+
 /// Answer a custody request from the agent itself with `status` and a
 /// closed-vocabulary `class` body — nothing reaches the KBS.
 async fn answer_locally<S>(
@@ -448,6 +615,7 @@ async fn answer_locally<S>(
     path: &'static str,
     status: u16,
     class: &'static str,
+    representation: ProxyWireRepresentation,
 ) -> KbsProxyOutcome
 where
     S: AsyncWrite + Unpin,
@@ -456,14 +624,9 @@ where
         status,
         body: ByteBuf::from(class.as_bytes().to_vec()),
     };
-    let mut frame = Vec::new();
-    if ciborium::ser::into_writer(&resp, &mut frame).is_err() {
-        return KbsProxyOutcome::Refused("encode");
+    if let Err(class) = write_response(stream, &resp, representation).await {
+        return KbsProxyOutcome::Refused(class);
     }
-    if write_framed(stream, &frame).await.is_err() {
-        return KbsProxyOutcome::Refused("write");
-    }
-    let _ = stream.shutdown().await;
     KbsProxyOutcome::CustodyAnswered {
         path,
         status,
@@ -616,11 +779,17 @@ pub async fn run_kbs_proxy_listener(
                     }
                 };
                 let backends = Arc::clone(&backends);
+                let allocator_conn = Arc::clone(&allocator);
                 conns.spawn(async move {
                     let _permit = permit;
-                    let outcome =
-                        handle_kbs_proxy_conn(stream, backends.as_ref(), vm_id.as_ref().map(|v| v.as_str()))
-                            .await;
+                    let outcome = handle_kbs_proxy_conn_for_cid(
+                        stream,
+                        backends.as_ref(),
+                        vm_id.as_ref().map(|v| v.as_str()),
+                        src_cid,
+                        Some(allocator_conn.as_ref()),
+                    )
+                    .await;
                     log_proxy(src_cid, &outcome);
                 });
             }
@@ -658,7 +827,7 @@ mod tests {
     #[async_trait]
     impl KbsBackend for StubBackend {
         async fn post(&self, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), ()> {
-            assert!(is_allowed_path(path));
+            assert!(is_allowed_path(path) || is_agentcore_path(path));
             *self.seen.lock().unwrap() = Some((path.to_string(), body.to_vec()));
             Ok((self.status, self.body.clone()))
         }
@@ -708,12 +877,14 @@ mod tests {
         }
     }
 
-    fn framed(req: &KbsProxyRequest) -> Vec<u8> {
-        let mut cbor = Vec::new();
-        ciborium::ser::into_writer(req, &mut cbor).unwrap();
+    fn framed_bytes(cbor: &[u8]) -> Vec<u8> {
         let mut wire = (cbor.len() as u32).to_be_bytes().to_vec();
-        wire.extend_from_slice(&cbor);
+        wire.extend_from_slice(cbor);
         wire
+    }
+
+    fn framed(req: &KbsProxyRequest) -> Vec<u8> {
+        framed_bytes(&req.encode().unwrap())
     }
 
     /// Run one connection: write `req`, return `(outcome, response)`.
@@ -733,8 +904,25 @@ mod tests {
         backends: ProxyBackends,
         vm_id: Option<&str>,
     ) -> (KbsProxyOutcome, Option<KbsProxyResponse>) {
+        exchange_wire_with_vm(framed(req), backends, vm_id).await
+    }
+
+    async fn exchange_wire_with_vm(
+        wire: Vec<u8>,
+        backends: ProxyBackends,
+        vm_id: Option<&str>,
+    ) -> (KbsProxyOutcome, Option<KbsProxyResponse>) {
+        let (outcome, frame) = exchange_wire_raw_with_vm(wire, backends, vm_id).await;
+        let response = frame.map(|body| KbsProxyResponse::decode(&body).unwrap());
+        (outcome, response)
+    }
+
+    async fn exchange_wire_raw_with_vm(
+        wire: Vec<u8>,
+        backends: ProxyBackends,
+        vm_id: Option<&str>,
+    ) -> (KbsProxyOutcome, Option<Vec<u8>>) {
         let (mut client, server) = tokio::io::duplex(8192);
-        let wire = framed(req);
         let vm_id = vm_id.map(str::to_string);
         let srv = tokio::spawn(async move {
             handle_kbs_proxy_conn(server, &backends, vm_id.as_deref()).await
@@ -746,7 +934,7 @@ mod tests {
             Ok(_) => {
                 let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
                 client.read_exact(&mut body).await.unwrap();
-                Some(ciborium::de::from_reader::<KbsProxyResponse, _>(&body[..]).unwrap())
+                Some(body)
             }
             // A refused connection writes no framed response (the server
             // returned before the write) — EOF here is expected.
@@ -784,6 +972,200 @@ mod tests {
         let (outcome, _) =
             exchange(&req, both(Arc::new(PanicBackend), Arc::new(PanicBackend))).await;
         assert_eq!(outcome, KbsProxyOutcome::Refused("path-forbidden"));
+    }
+
+    #[tokio::test]
+    async fn mirrors_exact_legacy_nonce_response_for_an_old_guest() {
+        let kbs = Arc::new(StubBackend::new(200, vec![7u8; 48]));
+        let req = KbsProxyRequest {
+            path: hippius_types::kbs_vsock::KBS_NONCE_PATH.to_string(),
+            body: ByteBuf::from(Vec::new()),
+        };
+        let expected = KbsProxyResponse {
+            status: 200,
+            body: ByteBuf::from(vec![7u8; 48]),
+        }
+        .encode_legacy()
+        .unwrap();
+        let (outcome, frame) = exchange_wire_raw_with_vm(
+            framed_bytes(&req.encode_legacy().unwrap()),
+            both(kbs, Arc::new(PanicBackend)),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, KbsProxyOutcome::Forwarded { status: 200 });
+        let frame = frame.unwrap();
+        assert_eq!(frame, expected);
+        assert!(KbsProxyResponse::decode(&frame).is_err());
+        assert_eq!(KbsProxyResponse::decode_legacy(&frame).unwrap().status, 200);
+    }
+
+    #[tokio::test]
+    async fn accepts_exact_legacy_on_every_pre_existing_route_and_forwards_once() {
+        use hippius_types::kbs_vsock::ALLOWED_PATHS;
+
+        for path in ALLOWED_PATHS {
+            let kbs = Arc::new(StubBackend::new(207, b"kbs-reply".to_vec()));
+            let vali = Arc::new(StubBackend::new(202, b"vali-reply".to_vec()));
+            let req = KbsProxyRequest {
+                path: (*path).to_string(),
+                body: ByteBuf::from(vec![1, 2, 3]),
+            };
+            let (outcome, frame) = exchange_wire_raw_with_vm(
+                framed_bytes(&req.encode_legacy().unwrap()),
+                with_custody(kbs.clone(), vali.clone()),
+                Some("vm-legacy"),
+            )
+            .await;
+            let lifecycle = is_lifecycle_path(path);
+            let expected_status = if lifecycle { 202 } else { 207 };
+            let expected_outcome = if is_custody_path(path) {
+                KbsProxyOutcome::CustodyForwarded {
+                    path,
+                    status: expected_status,
+                }
+            } else {
+                KbsProxyOutcome::Forwarded {
+                    status: expected_status,
+                }
+            };
+            assert_eq!(outcome, expected_outcome, "{path}");
+            let response = KbsProxyResponse::decode_legacy(&frame.unwrap()).unwrap();
+            assert_eq!(response.status, expected_status, "{path}");
+            let seen = if lifecycle {
+                assert!(kbs.seen.lock().unwrap().is_none(), "{path}");
+                vali.seen.lock().unwrap().clone().unwrap()
+            } else {
+                assert!(vali.seen.lock().unwrap().is_none(), "{path}");
+                kbs.seen.lock().unwrap().clone().unwrap()
+            };
+            assert_eq!(seen, ((*path).to_string(), vec![1, 2, 3]), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_every_legacy_agentcore_route_before_custody_or_backend() {
+        for path in AGENTCORE_PATHS {
+            let req = KbsProxyRequest {
+                path: (*path).to_string(),
+                body: ByteBuf::from(vec![0xa0]),
+            };
+            let (outcome, frame) = exchange_wire_raw_with_vm(
+                framed_bytes(&req.encode_legacy().unwrap()),
+                with_custody(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+                Some("vm-legacy"),
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Refused("non-canonical-agentcore"),
+                "{path}"
+            );
+            let frame = frame.unwrap();
+            assert!(KbsProxyResponse::decode(&frame).is_err(), "{path}");
+            let response = KbsProxyResponse::decode_legacy(&frame).unwrap();
+            assert_eq!(response.status, 400, "{path}");
+            assert_eq!(response.body.as_ref(), b"non-canonical-agentcore", "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mirrors_legacy_local_custody_refusal_without_a_backend_call() {
+        let req = custody_req(hippius_types::kbs_vsock::KBS_CUSTODY_BIND_PATH);
+        let (outcome, frame) = exchange_wire_raw_with_vm(
+            framed_bytes(&req.encode_legacy().unwrap()),
+            both(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+            Some("vm-legacy"),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            KbsProxyOutcome::CustodyAnswered {
+                path: hippius_types::kbs_vsock::KBS_CUSTODY_BIND_PATH,
+                status: 503,
+                class: retry_reason::DISABLED,
+            }
+        );
+        let response = KbsProxyResponse::decode_legacy(&frame.unwrap()).unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.body.as_ref(), b"custody-disabled");
+    }
+
+    #[tokio::test]
+    async fn rejects_malformed_legacy_before_any_backend() {
+        let req = KbsProxyRequest {
+            path: hippius_types::kbs_vsock::KBS_NONCE_PATH.to_string(),
+            body: ByteBuf::from(Vec::new()),
+        };
+        let mut malformed = req.encode_legacy().unwrap();
+        malformed.push(0);
+        let (outcome, resp) = exchange_wire_with_vm(
+            framed_bytes(&malformed),
+            both(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+            None,
+        )
+        .await;
+        assert_eq!(outcome, KbsProxyOutcome::Refused("decode"));
+        assert!(resp.is_none());
+    }
+
+    #[tokio::test]
+    async fn forwards_every_agentcore_path_to_the_kbs_with_its_query() {
+        for path in AGENTCORE_PATHS {
+            let kbs = Arc::new(StubBackend::new(404, b"attested-csr-disabled".to_vec()));
+            let full = format!("{path}?vm_id=vm-1");
+            let req = KbsProxyRequest {
+                path: full.clone(),
+                body: ByteBuf::from(vec![0xa0]),
+            };
+            let (outcome, resp) = exchange(&req, both(kbs.clone(), Arc::new(PanicBackend))).await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Forwarded { status: 404 },
+                "{path}"
+            );
+            assert_eq!(resp.unwrap().status, 404);
+            let seen = kbs.seen.lock().unwrap().clone().unwrap();
+            assert_eq!(seen.0, full);
+            assert_eq!(seen.1, vec![0xa0]);
+        }
+    }
+
+    #[test]
+    fn agentcore_paths_match_exactly() {
+        for p in [
+            "/v1/kbs/attested-csr/",
+            "/v1/kbs/attested-csr/challenge/x",
+            "/v1/kbs/attested-csrx",
+            "/v1/kbs/custody/escrow/",
+            "/V1/kbs/attested-csr",
+        ] {
+            assert!(!is_agentcore_path(p), "{p}");
+        }
+        assert!(is_agentcore_path("/v1/kbs/attested-csr?x=1"));
+    }
+
+    #[tokio::test]
+    async fn never_relays_the_admin_custody_escrow_public_key_read() {
+        // Admin-mTLS-only on the KBS; a guest must never reach it via vsock.
+        for path in [
+            "/v1/admin/agentcore/custody-escrow-public-key",
+            "/v1/admin/agentcore/custody-escrow-public-key?x=1",
+        ] {
+            assert!(!is_allowed_path(path), "{path}");
+            assert!(!is_agentcore_path(path), "{path}");
+            let req = KbsProxyRequest {
+                path: path.to_string(),
+                body: ByteBuf::from(vec![]),
+            };
+            let (outcome, _) =
+                exchange(&req, both(Arc::new(PanicBackend), Arc::new(PanicBackend))).await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Refused("path-forbidden"),
+                "{path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1148,5 +1530,258 @@ mod tests {
         let later = t0 + CUSTODY_REFILL_EVERY;
         assert!(gate.try_acquire("vm-new", later));
         assert_eq!(gate.tracked(), 1);
+    }
+
+    // --- sandbox CID lockdown (MED-2) ---
+
+    async fn exchange_for_cid(
+        req: &KbsProxyRequest,
+        backends: ProxyBackends,
+        vm_id: Option<&str>,
+        src_cid: u32,
+        allocator: &CidAllocator,
+    ) -> (KbsProxyOutcome, Option<KbsProxyResponse>) {
+        let wire = framed(req);
+        let (mut client, server) = tokio::io::duplex(8192);
+        let vm_id = vm_id.map(str::to_string);
+        let outcome_fut = async {
+            handle_kbs_proxy_conn_for_cid(
+                server,
+                &backends,
+                vm_id.as_deref(),
+                src_cid,
+                Some(allocator),
+            )
+            .await
+        };
+        let client_fut = async {
+            client.write_all(&wire).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut len_buf = [0u8; 4];
+            match client.read_exact(&mut len_buf).await {
+                Ok(_) => {
+                    let mut body = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+                    client.read_exact(&mut body).await.unwrap();
+                    Some(KbsProxyResponse::decode(&body).unwrap())
+                }
+                Err(_) => None,
+            }
+        };
+        tokio::join!(outcome_fut, client_fut)
+    }
+
+    #[tokio::test]
+    async fn sandbox_cid_blocks_custody_keepalive_and_agentcore_paths() {
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-kbs-1").unwrap();
+        let cid = alloc.allocate_for(&vm, true).unwrap();
+
+        let forbidden = CUSTODY_PATHS
+            .iter()
+            .copied()
+            .chain(AGENTCORE_PATHS.iter().copied())
+            .chain(std::iter::once(
+                hippius_types::kbs_vsock::KBS_KEEPALIVE_PATH,
+            ));
+        for path in forbidden {
+            let req = KbsProxyRequest {
+                path: path.to_string(),
+                body: ByteBuf::from(vec![0xa0u8]),
+            };
+            let (outcome, resp) = exchange_for_cid(
+                &req,
+                with_custody(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+                Some("sbx-kbs-1"),
+                cid,
+                &alloc,
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Refused("sandbox-path-forbidden"),
+                "{path}"
+            );
+            assert_eq!(resp.unwrap().status, 403, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_cid_seals_kbs_after_volume_stamp_confirm_but_keeps_stopped_ack() {
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-kbs-2").unwrap();
+        let cid = alloc.allocate_for(&vm, true).unwrap();
+        assert!(alloc.mark_verified(&vm, cid).unwrap());
+
+        for path in [
+            "/v1/kbs/nonce",
+            "/v1/kbs/release",
+            "/v1/kbs/volume-stamp/confirm",
+        ] {
+            let req = KbsProxyRequest {
+                path: path.to_string(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            let (outcome, resp) = exchange_for_cid(
+                &req,
+                both(
+                    Arc::new(StubBackend::new(200, vec![0xAA])),
+                    Arc::new(PanicBackend),
+                ),
+                Some("sbx-kbs-2"),
+                cid,
+                &alloc,
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Forwarded { status: 200 },
+                "{path}"
+            );
+            assert_eq!(resp.unwrap().status, 200, "{path}");
+        }
+
+        // Immediately sealed after volume-stamp/confirm: no backend touched.
+        for path in [
+            "/v1/kbs/nonce",
+            "/v1/kbs/release",
+            "/v1/kbs/volume-stamp/confirm",
+        ] {
+            let req = KbsProxyRequest {
+                path: path.to_string(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            let (outcome, resp) = exchange_for_cid(
+                &req,
+                both(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+                Some("sbx-kbs-2"),
+                cid,
+                &alloc,
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Refused("sandbox-kbs-sealed"),
+                "{path}"
+            );
+            assert_eq!(resp.unwrap().status, 403, "{path}");
+        }
+
+        // §24 clean poweroff SignedStoppedAck still routes to vali.
+        let stopped = KbsProxyRequest {
+            path: "/v1/lifecycle/stopped?vm_id=sbx-kbs-2&generation=1".to_string(),
+            body: ByteBuf::from(vec![0xBB; 32]),
+        };
+        let (outcome, resp) = exchange_for_cid(
+            &stopped,
+            both(
+                Arc::new(PanicBackend),
+                Arc::new(StubBackend::new(202, vec![])),
+            ),
+            Some("sbx-kbs-2"),
+            cid,
+            &alloc,
+        )
+        .await;
+        assert_eq!(outcome, KbsProxyOutcome::Forwarded { status: 202 });
+        assert_eq!(resp.unwrap().status, 202);
+    }
+
+    #[tokio::test]
+    async fn readopted_sandbox_cid_starts_with_kbs_sealed() {
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-adopted").unwrap();
+        alloc.reserve_adopted(&vm, 77, false, true, false).unwrap();
+        let req = KbsProxyRequest {
+            path: "/v1/kbs/release".to_string(),
+            body: ByteBuf::from(vec![1u8]),
+        };
+        let (outcome, resp) = exchange_for_cid(
+            &req,
+            both(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+            None,
+            77,
+            &alloc,
+        )
+        .await;
+        assert_eq!(outcome, KbsProxyOutcome::Refused("sandbox-kbs-sealed"));
+        assert_eq!(resp.unwrap().status, 403);
+    }
+
+    #[tokio::test]
+    async fn sandbox_volume_stamp_confirm_seals_kbs_even_on_transport_error() {
+        struct TransportErrBackend;
+        #[async_trait]
+        impl KbsBackend for TransportErrBackend {
+            async fn post(&self, _p: &str, _b: &[u8]) -> Result<(u16, Vec<u8>), ()> {
+                Err(())
+            }
+        }
+
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-kbs-terr").unwrap();
+        let cid = alloc.allocate_for(&vm, true).unwrap();
+        assert!(alloc.mark_verified(&vm, cid).unwrap());
+
+        // 1. `/v1/kbs/release` succeeds (normally arms 45s fallback window).
+        let rel = KbsProxyRequest {
+            path: "/v1/kbs/release".to_string(),
+            body: ByteBuf::from(vec![1u8]),
+        };
+        let (rel_out, _) = exchange_for_cid(
+            &rel,
+            both(
+                Arc::new(StubBackend::new(200, vec![0xAA])),
+                Arc::new(PanicBackend),
+            ),
+            Some("sbx-kbs-terr"),
+            cid,
+            &alloc,
+        )
+        .await;
+        assert_eq!(rel_out, KbsProxyOutcome::Forwarded { status: 200 });
+        assert!(alloc.sandbox_kbs_allowed(cid, Instant::now()));
+
+        // 2. `/v1/kbs/volume-stamp/confirm` hits a KBS transport error (`Err(())`).
+        let confirm = KbsProxyRequest {
+            path: "/v1/kbs/volume-stamp/confirm".to_string(),
+            body: ByteBuf::from(vec![1u8]),
+        };
+        let (conf_out, conf_resp) = exchange_for_cid(
+            &confirm,
+            both(Arc::new(TransportErrBackend), Arc::new(PanicBackend)),
+            Some("sbx-kbs-terr"),
+            cid,
+            &alloc,
+        )
+        .await;
+        assert_eq!(conf_out, KbsProxyOutcome::Refused("kbs-transport"));
+        assert!(conf_resp.is_none());
+
+        // 3. `:19266` is IMMEDIATELY sealed (`sandbox-kbs-sealed`, zero 45s window).
+        assert!(!alloc.sandbox_kbs_allowed(cid, Instant::now()));
+        for path in [
+            "/v1/kbs/nonce",
+            "/v1/kbs/release",
+            "/v1/kbs/volume-stamp/confirm",
+        ] {
+            let req = KbsProxyRequest {
+                path: path.to_string(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            let (outcome, resp) = exchange_for_cid(
+                &req,
+                both(Arc::new(PanicBackend), Arc::new(PanicBackend)),
+                Some("sbx-kbs-terr"),
+                cid,
+                &alloc,
+            )
+            .await;
+            assert_eq!(
+                outcome,
+                KbsProxyOutcome::Refused("sandbox-kbs-sealed"),
+                "{path}"
+            );
+            assert_eq!(resp.unwrap().status, 403, "{path}");
+        }
     }
 }

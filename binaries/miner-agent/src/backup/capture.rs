@@ -174,6 +174,18 @@ impl SpaceLedger {
         }
     }
 
+    /// The host ledger's free-space view over `miner_root` (live disks'
+    /// unwritten tails netted out), but with its own counter: a test that
+    /// asserts on `reserved()` must not read the process-wide one, which
+    /// every concurrent test's host reservation moves.
+    #[cfg(test)]
+    pub(crate) fn host_isolated(miner_root: impl Into<PathBuf>) -> Self {
+        Self {
+            own: Some(Mutex::new(0)),
+            ..Self::host(miner_root)
+        }
+    }
+
     fn counter(&self) -> MutexGuard<'_, u64> {
         match &self.own {
             Some(own) => own
@@ -1851,7 +1863,10 @@ mod tests {
         promise_all_but(dir.path(), 0);
         let (m, _q) = qemu(&[], 3, false);
         let d = domain();
-        let ledger = SpaceLedger::host(dir.path());
+        // The live disk's tail is netted out as on the host ledger; the
+        // counter is this ledger's own, so no concurrent test's host
+        // reservation shows up in the assertion below.
+        let ledger = SpaceLedger::host_isolated(dir.path());
         let r = req(&d, dir.path(), BackupKind::Full, "hippius-bk-r1", None);
         let err = capture(m.as_ref(), &FakeImg, &ledger, &r, fast())
             .await

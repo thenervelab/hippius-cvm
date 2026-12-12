@@ -207,10 +207,7 @@ async fn the_encoded_vector_is_accepted_and_acked() {
     // for the boot unit.
     let live = nft.live().unwrap();
     assert!(live.contains(&v.content_sha256), "{live}");
-    assert!(
-        live.contains("oifname != { \"eth0\", \"virbr0\" }"),
-        "{live}"
-    );
+    assert!(live.contains("oifname != \"eth0\""), "{live}");
     assert_eq!(
         std::fs::read_to_string(dir.path().join("ruleset.nft")).unwrap(),
         live
@@ -326,4 +323,37 @@ async fn an_edge_mode_policy_is_refused_unpersisted() {
     );
     assert_eq!(NetPolicyStore::new(dir.path()).current().unwrap(), None);
     assert!(nft.applied().is_empty());
+
+    let mut future_ver = vector().payload;
+    future_ver.policy_version = 3;
+    assert_eq!(
+        post(addr, &signed_policy("np-v3", TEST_MINER_ID, &future_ver)).await,
+        (422, "net-policy-unsupported".to_string())
+    );
+    assert_eq!(NetPolicyStore::new(dir.path()).current().unwrap(), None);
+
+    let mut v2_empty = vector().payload;
+    v2_empty.policy_version = 2;
+    assert_eq!(
+        hippius_miner_agent::netpolicy::content_sha256_hex(&v2_empty).unwrap(),
+        "7d9277d7b04c083994f9a5b61c42ed7e41a8e3bf6d3dfe496234b1163854d2dc"
+    );
+
+    let mut v2 = vector().payload;
+    v2.policy_version = 2;
+    v2.blocked_ipv4 = vec!["1.1.1.1".into(), "9.9.9.0/24".into()];
+    let want_sha = hippius_miner_agent::netpolicy::content_sha256_hex(&v2).unwrap();
+    assert_eq!(
+        want_sha,
+        "e4f5c866e0f3cd6bfbcf19756c505943b34477a7afa3a681a58344af344cfc61"
+    );
+    assert_eq!(
+        post(addr, &signed_policy("np-v2", TEST_MINER_ID, &v2)).await,
+        (200, format!("applied:7:{want_sha}"))
+    );
+    let live = nft.live().unwrap();
+    assert!(
+        live.contains("elements = { 1.1.1.1, 9.9.9.0/24 }"),
+        "{live}"
+    );
 }

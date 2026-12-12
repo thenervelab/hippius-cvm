@@ -21,6 +21,7 @@
 //! CvmHandle doc explicitly calls caching it in miner state §20-safe —
 //! so persisting these snapshots leaks nothing.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,12 @@ use crate::error::{MinerAgentError, Result};
 /// CVM. On the same durable volume as the boot-counter state disks, so
 /// it survives an agent restart.
 const ADOPT_SUBDIR: &str = "adopt";
+
+/// Upper bound on an on-disk adoption snapshot JSON file. A valid
+/// snapshot with an 8 KiB `OrderTicket` (16 KiB hex) plus metadata is
+/// under 24 KiB; capping reads at 64 KiB prevents a corrupt file from
+/// exhausting memory during startup re-adoption (#2265).
+const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024;
 
 /// The on-disk, restart-surviving snapshot of a [`CvmHandle`]. All
 /// fields are plain scalars / hex strings so the `[u8; 48]` launch
@@ -49,6 +56,11 @@ pub struct PersistedHandle {
     pub data_disk_size_gb: u32,
     pub luks_disk_path: String,
     pub cid: u32,
+    /// Hex-encoded `COSE_Sign1` `OrderTicket` bytes cached for `<24 h`
+    /// in-guest reboot re-push. `#[serde(default)]` so any legacy snapshot
+    /// written without this field deserializes to an empty ticket rather
+    /// than failing `adopt::list` (#2265).
+    #[serde(default)]
     pub cose_ticket_hex: String,
     /// PR-7 — `true` for the singleton diskless Infra host-attestor
     /// snapshot. `#[serde(default)]` (⇒ `false` ⇒ [`DomainProfile::Tenant`])
@@ -56,6 +68,11 @@ pub struct PersistedHandle {
     /// re-adopts exactly as before.
     #[serde(default)]
     pub is_infra: bool,
+    /// HIGH-2 / MED-2 — `true` for a confidential sandbox CVM launched on
+    /// `hippius-sandbox` (`virbr-sbx`, tap `hvs<cid>`). Preserves host-side
+    /// vsock CID lockdown across agent restarts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_sandbox: bool,
     /// Customer-held keys: the guardian endpoint and the canonical-CBOR
     /// launch recipe (hex) of a customer-keys VM — so a guest that
     /// (re)boots after an agent restart can still reach its guardian.
@@ -81,6 +98,7 @@ impl From<&CvmHandle> for PersistedHandle {
             cid: h.cid,
             cose_ticket_hex: hex::encode(&h.cose_ticket),
             is_infra: h.is_infra(),
+            is_sandbox: h.is_sandbox(),
             guardian_ep: h.guardian.as_ref().map(|g| g.endpoint.clone()),
             // A recipe that was valid at launch always encodes; `None` here
             // only drops the route (the relay then refuses), never the VM.
@@ -103,6 +121,9 @@ impl PersistedHandle {
         let launch_digest: [u8; LAUNCH_DIGEST_LEN] = digest_vec
             .try_into()
             .map_err(|_| MinerAgentError::LaunchInput("adopt-digest-len"))?;
+        if self.cose_ticket_hex.len() > hippius_types::ticket_vsock::MAX_TICKET_BYTES * 2 {
+            return Err(MinerAgentError::LaunchInput("adopt-ticket-oversize"));
+        }
         let cose_ticket = hex::decode(&self.cose_ticket_hex)
             .map_err(|_| MinerAgentError::LaunchInput("adopt-ticket-hex"))?;
         let guardian = self.guardian_route();
@@ -110,6 +131,8 @@ impl PersistedHandle {
             vm_id: VmId::new(&self.vm_id)?,
             profile: if self.is_infra {
                 DomainProfile::Infra
+            } else if self.is_sandbox {
+                DomainProfile::Sandbox
             } else {
                 DomainProfile::Tenant
             },
@@ -500,7 +523,7 @@ pub fn list(state_root: &Path) -> Vec<PersistedHandle> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(file) = std::fs::File::open(&path) else {
             eprintln!(
                 "hippius-miner-agent: re-adopt: UNREADABLE snapshot {} — skipped; \
                  if its domain is live the orphan sweep still accounts for it",
@@ -508,6 +531,27 @@ pub fn list(state_root: &Path) -> Vec<PersistedHandle> {
             );
             continue;
         };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            eprintln!(
+                "hippius-miner-agent: re-adopt: UNREADABLE snapshot {} — skipped; \
+                 if its domain is live the orphan sweep still accounts for it",
+                path.display()
+            );
+            continue;
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SNAPSHOT_BYTES {
+            eprintln!(
+                "hippius-miner-agent: re-adopt: OVERSIZED snapshot {} (>{MAX_SNAPSHOT_BYTES} B) — skipped; \
+                 if its domain is live the orphan sweep still accounts for it",
+                path.display()
+            );
+            continue;
+        }
         match serde_json::from_slice::<PersistedHandle>(&bytes) {
             Ok(ph) => out.push(ph),
             // Loud, not silent: a snapshot we cannot decode is a VM we
@@ -735,6 +779,57 @@ mod tests {
         std::fs::write(dir.path().join(ADOPT_SUBDIR).join("legacy-1.json"), legacy).unwrap();
         let ph = list(dir.path()).into_iter().next().unwrap();
         assert!(!ph.is_infra);
+    }
+
+    #[test]
+    fn snapshot_missing_cose_ticket_hex_deserializes_with_empty_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(ADOPT_SUBDIR)).unwrap();
+        let no_ticket_key = format!(
+            r#"{{
+                "vm_id": "legacy-no-ticket",
+                "domain_id": "hippius-tenant-legacy-no-ticket",
+                "domain_uuid": "11111111-2222-4333-8444-555555555555",
+                "launch_digest_hex": "{}",
+                "cpu_count": 2,
+                "memory_mb": 2048,
+                "data_disk_size_gb": 10,
+                "luks_disk_path": "/var/lib/hippius-miner/data/legacy-no-ticket.img",
+                "cid": 7
+            }}"#,
+            "07".repeat(LAUNCH_DIGEST_LEN),
+        );
+        std::fs::write(
+            dir.path().join(ADOPT_SUBDIR).join("legacy-no-ticket.json"),
+            no_ticket_key,
+        )
+        .unwrap();
+        let rebuilt = list(dir.path())
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        assert!(rebuilt.cose_ticket.is_empty());
+        assert_eq!(rebuilt.vm_id.as_str(), "legacy-no-ticket");
+    }
+
+    #[test]
+    fn oversized_snapshot_file_or_ticket_hex_is_refused_before_unbounded_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        persist(dir.path(), &sample_handle("healthy", 5)).unwrap();
+        let huge = vec![b' '; (MAX_SNAPSHOT_BYTES as usize) + 128];
+        std::fs::write(dir.path().join(ADOPT_SUBDIR).join("huge.json"), &huge).unwrap();
+        let listed = list(dir.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].vm_id, "healthy");
+
+        let mut ph = PersistedHandle::from(&sample_handle("big-ticket", 6));
+        ph.cose_ticket_hex = "aa".repeat(hippius_types::ticket_vsock::MAX_TICKET_BYTES + 1);
+        assert!(matches!(
+            ph.into_handle(),
+            Err(MinerAgentError::LaunchInput("adopt-ticket-oversize"))
+        ));
     }
 
     #[test]

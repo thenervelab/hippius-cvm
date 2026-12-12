@@ -26,8 +26,13 @@
 //! `u32` big-endian length prefix (the same framing as
 //! [`crate::ticket_vsock`] and the guest→Edge relay):
 //!
-//! - guest → host: [`KbsProxyRequest`] `{ path, body }`
-//! - host → guest: [`KbsProxyResponse`] `{ status, body }`
+//! - guest → host: [`KbsProxyRequest`] `{ body, path }` in canonical map order
+//! - host → guest: [`KbsProxyResponse`] `{ body, status }` in canonical map order
+//!
+//! For a coordinated host/guest rollout, the explicitly named legacy codecs
+//! also retain the original Ciborium struct order `{path, body}` and
+//! `{status, body}`. They accept only that exact typed byte image; the strict
+//! canonical decoders never fall back to them.
 //!
 //! The host MUST restrict `path` to the allow-listed endpoints (see
 //! [`is_allowed_path`]) so the proxy can never be coerced into an
@@ -55,9 +60,31 @@
 // here already imports its alloc types explicitly; this one did not, so
 // the crate stopped building for `wasm32-unknown-unknown` — invisibly,
 // since a host-target build resolves `String` from the std prelude.
-use alloc::string::String;
-use serde::{Deserialize, Serialize};
+use crate::{HippiusTypesError, Result};
+use alloc::{format, string::String, vec::Vec};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_bytes::ByteBuf;
+
+/// Original Ciborium struct-order encoding, retained only for explicit
+/// mixed-version relay compatibility. Typed re-encoding rejects every other
+/// byte image, including tags, integer-array byte strings and trailing data.
+fn encode_legacy_value<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    ciborium::ser::into_writer(value, &mut bytes)
+        .map_err(|e| HippiusTypesError::Cbor(format!("legacy encode: {e}")))?;
+    Ok(bytes)
+}
+
+fn decode_legacy_value<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let value: T = ciborium::de::from_reader(bytes)
+        .map_err(|e| HippiusTypesError::Cbor(format!("legacy decode: {e}")))?;
+    if encode_legacy_value(&value)? != bytes {
+        return Err(HippiusTypesError::Cbor(
+            "not the exact legacy encoding of its own value".into(),
+        ));
+    }
+    Ok(value)
+}
 
 /// AF_VSOCK port the miner-agent listens on for the KBS proxy. Distinct
 /// from [`crate::ticket_vsock::PORT`] (host→guest ticket push) and the
@@ -218,6 +245,29 @@ pub struct KbsProxyRequest {
     pub body: ByteBuf,
 }
 
+impl KbsProxyRequest {
+    /// Encode the outer envelope as RFC 8949 deterministic CBOR. The body
+    /// remains opaque and is forwarded verbatim.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        crate::cbor::encode_canonical(self)
+    }
+
+    /// Decode only the exact canonical outer envelope.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        crate::cbor::decode_canonical(bytes)
+    }
+
+    /// Encode the pre-canonical `{path, body}` envelope for an old guest.
+    pub fn encode_legacy(&self) -> Result<Vec<u8>> {
+        encode_legacy_value(self)
+    }
+
+    /// Decode only the exact pre-canonical `{path, body}` envelope.
+    pub fn decode_legacy(bytes: &[u8]) -> Result<Self> {
+        decode_legacy_value(bytes)
+    }
+}
+
 /// Host → guest: the KBS's HTTP response, relayed verbatim. `status`
 /// is the real KBS HTTP status (200 / 403 / …) so the guest's existing
 /// `kbs_client` status handling is unchanged.
@@ -228,6 +278,29 @@ pub struct KbsProxyResponse {
     pub status: u16,
     /// The KBS response body, verbatim.
     pub body: ByteBuf,
+}
+
+impl KbsProxyResponse {
+    /// Encode the outer envelope as RFC 8949 deterministic CBOR. The body
+    /// remains opaque and is returned verbatim, including non-CBOR errors.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        crate::cbor::encode_canonical(self)
+    }
+
+    /// Decode only the exact canonical outer envelope.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        crate::cbor::decode_canonical(bytes)
+    }
+
+    /// Encode the pre-canonical `{status, body}` envelope for an old guest.
+    pub fn encode_legacy(&self) -> Result<Vec<u8>> {
+        encode_legacy_value(self)
+    }
+
+    /// Decode only the exact pre-canonical `{status, body}` envelope.
+    pub fn decode_legacy(bytes: &[u8]) -> Result<Self> {
+        decode_legacy_value(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -311,27 +384,186 @@ mod tests {
         assert!(!is_lifecycle_path(KBS_VOLUME_STAMP_CONFIRM_PATH));
     }
 
+    const REQUEST_CANONICAL: &[u8] = &[
+        0xa2, 0x64, b'b', b'o', b'd', b'y', 0x43, 1, 2, 3, 0x64, b'p', b'a', b't', b'h', 0x6d,
+        b'/', b'v', b'1', b'/', b'k', b'b', b's', b'/', b'n', b'o', b'n', b'c', b'e',
+    ];
+    const RESPONSE_CANONICAL: &[u8] = &[
+        0xa2, 0x64, b'b', b'o', b'd', b'y', 0x43, 9, 8, 7, 0x66, b's', b't', b'a', b't', b'u',
+        b's', 0x18, 0xc8,
+    ];
+    const REQUEST_LEGACY: &[u8] = &[
+        0xa2, 0x64, b'p', b'a', b't', b'h', 0x6d, b'/', b'v', b'1', b'/', b'k', b'b', b's', b'/',
+        b'n', b'o', b'n', b'c', b'e', 0x64, b'b', b'o', b'd', b'y', 0x43, 1, 2, 3,
+    ];
+    const RESPONSE_LEGACY: &[u8] = &[
+        0xa2, 0x66, b's', b't', b'a', b't', b'u', b's', 0x18, 0xc8, 0x64, b'b', b'o', b'd', b'y',
+        0x43, 9, 8, 7,
+    ];
+
     #[test]
-    fn request_round_trips_cbor() {
+    fn request_uses_exact_canonical_cbor_and_round_trips() {
         let req = KbsProxyRequest {
-            path: "/v1/kbs/release".to_string(),
+            path: "/v1/kbs/nonce".to_string(),
             body: ByteBuf::from(vec![1u8, 2, 3]),
         };
-        let mut buf = Vec::new();
-        ciborium::ser::into_writer(&req, &mut buf).unwrap();
-        let back: KbsProxyRequest = ciborium::de::from_reader(&buf[..]).unwrap();
-        assert_eq!(req, back);
+        assert_eq!(req.encode().unwrap(), REQUEST_CANONICAL);
+        assert_eq!(KbsProxyRequest::decode(REQUEST_CANONICAL).unwrap(), req);
     }
 
     #[test]
-    fn response_round_trips_cbor() {
+    fn response_uses_exact_canonical_cbor_and_round_trips() {
         let resp = KbsProxyResponse {
             status: 200,
-            body: ByteBuf::from(vec![9u8; 48]),
+            body: ByteBuf::from(vec![9u8, 8, 7]),
         };
-        let mut buf = Vec::new();
-        ciborium::ser::into_writer(&resp, &mut buf).unwrap();
-        let back: KbsProxyResponse = ciborium::de::from_reader(&buf[..]).unwrap();
-        assert_eq!(resp, back);
+        assert_eq!(resp.encode().unwrap(), RESPONSE_CANONICAL);
+        assert_eq!(KbsProxyResponse::decode(RESPONSE_CANONICAL).unwrap(), resp);
+    }
+
+    #[test]
+    fn legacy_vectors_are_exact_and_cross_rejected() {
+        let req = KbsProxyRequest {
+            path: "/v1/kbs/nonce".to_string(),
+            body: ByteBuf::from(vec![1u8, 2, 3]),
+        };
+        let resp = KbsProxyResponse {
+            status: 200,
+            body: ByteBuf::from(vec![9u8, 8, 7]),
+        };
+        assert_eq!(req.encode_legacy().unwrap(), REQUEST_LEGACY);
+        assert_eq!(KbsProxyRequest::decode_legacy(REQUEST_LEGACY).unwrap(), req);
+        assert_eq!(resp.encode_legacy().unwrap(), RESPONSE_LEGACY);
+        assert_eq!(
+            KbsProxyResponse::decode_legacy(RESPONSE_LEGACY).unwrap(),
+            resp
+        );
+        assert!(KbsProxyRequest::decode(REQUEST_LEGACY).is_err());
+        assert!(KbsProxyResponse::decode(RESPONSE_LEGACY).is_err());
+        assert!(KbsProxyRequest::decode_legacy(REQUEST_CANONICAL).is_err());
+        assert!(KbsProxyResponse::decode_legacy(RESPONSE_CANONICAL).is_err());
+    }
+
+    #[test]
+    fn legacy_decode_requires_the_exact_typed_byte_image() {
+        let mut trailing = REQUEST_LEGACY.to_vec();
+        trailing.push(0);
+        let mut non_shortest = REQUEST_LEGACY.to_vec();
+        let body = non_shortest
+            .windows(4)
+            .position(|w| w == [0x43, 1, 2, 3])
+            .unwrap();
+        non_shortest.splice(body..body + 4, [0x58, 3, 1, 2, 3]);
+        let mut indefinite_map = REQUEST_LEGACY.to_vec();
+        indefinite_map[0] = 0xbf;
+        indefinite_map.push(0xff);
+        let mut indefinite_body = REQUEST_LEGACY.to_vec();
+        let body = indefinite_body
+            .windows(4)
+            .position(|w| w == [0x43, 1, 2, 3])
+            .unwrap();
+        indefinite_body.splice(body..body + 4, [0x5f, 0x42, 1, 2, 0x41, 3, 0xff]);
+        let mut integer_array = REQUEST_LEGACY.to_vec();
+        let body = integer_array
+            .windows(4)
+            .position(|w| w == [0x43, 1, 2, 3])
+            .unwrap();
+        integer_array[body] = 0x83;
+        let mut unknown = REQUEST_LEGACY.to_vec();
+        unknown[0] = 0xa3;
+        unknown.extend([0x61, b'x', 0]);
+        let mut duplicate = REQUEST_LEGACY.to_vec();
+        duplicate[0] = 0xa3;
+        duplicate.extend([0x64, b'b', b'o', b'd', b'y', 0x40]);
+        for bytes in [
+            trailing,
+            non_shortest,
+            indefinite_map,
+            indefinite_body,
+            integer_array,
+            unknown,
+            duplicate,
+        ] {
+            assert!(
+                KbsProxyRequest::decode_legacy(&bytes).is_err(),
+                "{bytes:02x?}"
+            );
+        }
+
+        let mut response_array = RESPONSE_LEGACY.to_vec();
+        let body = response_array
+            .windows(4)
+            .position(|w| w == [0x43, 9, 8, 7])
+            .unwrap();
+        response_array[body] = 0x83;
+        assert!(KbsProxyResponse::decode_legacy(&response_array).is_err());
+    }
+
+    #[test]
+    fn non_canonical_request_envelopes_are_rejected() {
+        let wrong_map_order: &[u8] = &[
+            0xa2, 0x64, b'p', b'a', b't', b'h', 0x6d, b'/', b'v', b'1', b'/', b'k', b'b', b's',
+            b'/', b'n', b'o', b'n', b'c', b'e', 0x64, b'b', b'o', b'd', b'y', 0x43, 1, 2, 3,
+        ];
+        let non_shortest_body_length: &[u8] = &[
+            0xa2, 0x64, b'b', b'o', b'd', b'y', 0x58, 0x03, 1, 2, 3, 0x64, b'p', b'a', b't', b'h',
+            0x6d, b'/', b'v', b'1', b'/', b'k', b'b', b's', b'/', b'n', b'o', b'n', b'c', b'e',
+        ];
+        let indefinite_map: &[u8] = &[
+            0xbf, 0x64, b'b', b'o', b'd', b'y', 0x43, 1, 2, 3, 0x64, b'p', b'a', b't', b'h', 0x6d,
+            b'/', b'v', b'1', b'/', b'k', b'b', b's', b'/', b'n', b'o', b'n', b'c', b'e', 0xff,
+        ];
+        let indefinite_body: &[u8] = &[
+            0xa2, 0x64, b'b', b'o', b'd', b'y', 0x5f, 0x42, 1, 2, 0x41, 3, 0xff, 0x64, b'p', b'a',
+            b't', b'h', 0x6d, b'/', b'v', b'1', b'/', b'k', b'b', b's', b'/', b'n', b'o', b'n',
+            b'c', b'e',
+        ];
+        for bytes in [
+            wrong_map_order,
+            non_shortest_body_length,
+            indefinite_map,
+            indefinite_body,
+        ] {
+            assert!(KbsProxyRequest::decode(bytes).is_err(), "{bytes:02x?}");
+        }
+        let mut trailing = REQUEST_CANONICAL.to_vec();
+        trailing.push(0);
+        assert!(KbsProxyRequest::decode(&trailing).is_err());
+    }
+
+    #[test]
+    fn non_canonical_response_envelopes_are_rejected() {
+        let wrong_map_order: &[u8] = &[
+            0xa2, 0x66, b's', b't', b'a', b't', b'u', b's', 0x18, 0xc8, 0x64, b'b', b'o', b'd',
+            b'y', 0x43, 9, 8, 7,
+        ];
+        let non_shortest_status: &[u8] = &[
+            0xa2, 0x64, b'b', b'o', b'd', b'y', 0x43, 9, 8, 7, 0x66, b's', b't', b'a', b't', b'u',
+            b's', 0x19, 0x00, 0xc8,
+        ];
+        let non_shortest_body_length: &[u8] = &[
+            0xa2, 0x64, b'b', b'o', b'd', b'y', 0x58, 0x03, 9, 8, 7, 0x66, b's', b't', b'a', b't',
+            b'u', b's', 0x18, 0xc8,
+        ];
+        let indefinite_map: &[u8] = &[
+            0xbf, 0x64, b'b', b'o', b'd', b'y', 0x43, 9, 8, 7, 0x66, b's', b't', b'a', b't', b'u',
+            b's', 0x18, 0xc8, 0xff,
+        ];
+        let indefinite_body: &[u8] = &[
+            0xa2, 0x64, b'b', b'o', b'd', b'y', 0x5f, 0x42, 9, 8, 0x41, 7, 0xff, 0x66, b's', b't',
+            b'a', b't', b'u', b's', 0x18, 0xc8,
+        ];
+        for bytes in [
+            wrong_map_order,
+            non_shortest_status,
+            non_shortest_body_length,
+            indefinite_map,
+            indefinite_body,
+        ] {
+            assert!(KbsProxyResponse::decode(bytes).is_err(), "{bytes:02x?}");
+        }
+        let mut trailing = RESPONSE_CANONICAL.to_vec();
+        trailing.push(0);
+        assert!(KbsProxyResponse::decode(&trailing).is_err());
     }
 }
