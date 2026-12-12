@@ -982,6 +982,7 @@ async fn readopt_tracks_old_and_new_style_domains_side_by_side() {
     with_net.net = Some(hippius_miner_agent::orders::NetSpec {
         cap_mbps: Some(250),
         isolate: true,
+        sandbox_bridge: false,
     });
     let new = lc1.launch(with_net).await.unwrap();
     let new_cid = lc1.cid_allocator().cid_for_vm(&new).unwrap().unwrap();
@@ -1020,6 +1021,17 @@ fn net_order(vm_id: &str) -> LaunchOrder {
     o.net = Some(hippius_miner_agent::orders::NetSpec {
         cap_mbps: None,
         isolate: true,
+        sandbox_bridge: false,
+    });
+    o
+}
+
+fn sandbox_net_order(vm_id: &str) -> LaunchOrder {
+    let mut o = order(vm_id);
+    o.net = Some(hippius_miner_agent::orders::NetSpec {
+        cap_mbps: Some(100),
+        isolate: true,
+        sandbox_bridge: true,
     });
     o
 }
@@ -1135,6 +1147,7 @@ async fn a_launch_with_an_out_of_range_cap_is_refused() {
         o.net = Some(hippius_miner_agent::orders::NetSpec {
             cap_mbps: Some(cap),
             isolate: false,
+            sandbox_bridge: false,
         });
         assert_eq!(
             lc.launch(o).await.unwrap_err().to_string(),
@@ -1142,6 +1155,57 @@ async fn a_launch_with_an_out_of_range_cap_is_refused() {
         );
     }
     assert_eq!(driver.defined_count().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn sandbox_bridge_launch_isolates_network_and_locks_down_vsock_across_readopt() {
+    let driver = Arc::new(MockLibvirtDriver::new());
+    let tmp = tempfile::tempdir().unwrap();
+    let lc = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
+
+    // Launch a legacy unisolated domain on `default` and a sandbox on `hippius-sandbox`.
+    let _legacy = lc.launch(order("cvm-legacy")).await.unwrap();
+    let sbx = lc.launch(sandbox_net_order("cvm-sbx")).await.unwrap();
+    let sbx_cid = lc.cid_allocator().cid_for_vm(&sbx).unwrap().unwrap();
+
+    // `default` DHCP hosts remain untouched; sandbox DHCP hosts live on `hippius-sandbox`.
+    assert!(driver.dhcp_hosts().is_empty());
+    let sbx_hosts = driver.sandbox_dhcp_hosts();
+    assert_eq!(sbx_hosts.len(), 1);
+    let (mac, ip) = sbx_hosts[0].clone();
+    assert!(mac.starts_with("02:68:77:"), "{mac}");
+    assert!(ip.to_string().starts_with("192.168.123."), "{ip}");
+
+    let xml = live_xml(&driver, "cvm-sbx").await;
+    assert!(xml.contains("<source network='hippius-sandbox'/>"), "{xml}");
+    assert!(
+        xml.contains(&format!("<target dev='hvs{sbx_cid}'/>")),
+        "{xml}"
+    );
+    assert!(xml.contains("<port isolated='yes'/>"), "{xml}");
+    assert!(
+        xml.contains(&format!("<parameter name='IP' value='{ip}'/>")),
+        "{xml}"
+    );
+
+    // Host vsock gates treat CID as sandbox and refuse guardian relay even if guardian_ep was present.
+    assert!(lc.cid_allocator().is_sandbox_cid(sbx_cid));
+    assert_eq!(lc.guardian_route_for_cid(sbx_cid), Err("sandbox-cid"));
+
+    // Agent restart / re-adoption preserves sandbox CID lockdown with KBS permanently sealed.
+    let lc2 = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
+    assert_eq!(lc2.readopt_running().await.unwrap(), 2);
+    assert!(lc2.cid_allocator().is_sandbox_cid(sbx_cid));
+    assert!(!lc2
+        .cid_allocator()
+        .sandbox_kbs_allowed(sbx_cid, std::time::Instant::now()));
+    assert_eq!(lc2.guardian_route_for_cid(sbx_cid), Err("sandbox-cid"));
+
+    // Clean stop + destroy releases the sandbox DHCP reservation.
+    lc2.stop(&sbx, false).await.unwrap();
+    lc2.destroy(&sbx, None).await.unwrap();
+    assert!(driver.sandbox_dhcp_hosts().is_empty());
+    assert!(!lc2.cid_allocator().is_sandbox_cid(sbx_cid));
 }
 
 #[tokio::test]
@@ -3281,7 +3345,7 @@ async fn a_first_launch_marks_its_record_ran_before_the_domain_starts() {
 
 #[tokio::test]
 async fn after_the_backfill_a_relaunch_onto_a_host_without_the_vm_is_disks_missing() {
-    // kbsc-1 on a host past its backfill: nothing of the VM here, no
+    // A VM on a host past its backfill: nothing of the VM here, no
     // record — the class vali stops relaunching on, not a record refusal.
     let tmp = tempfile::tempdir().unwrap();
     mark_backfilled(tmp.path());
@@ -3634,4 +3698,113 @@ async fn a_repeated_preflight_for_a_running_vm_fits_a_full_host() {
         lc.reserve_preflight_capacity(&vm("cvm-a"), None, 3, 2048, 10),
         Err(MinerAgentError::InsufficientResources)
     ));
+}
+
+#[tokio::test]
+async fn readopt_preserves_valid_ticket_expiry_and_relaunch_replaces_expired_shutoff_handle() {
+    use hippius_miner_agent::lifecycle::{CachedTicketError, ValidCachedTicket};
+
+    fn ticket_with_expiry(tag: &str, expiry: u64) -> Vec<u8> {
+        let payload = Value::Map(vec![
+            (Value::Text("v".into()), Value::Integer(2.into())),
+            (Value::Text("flavor".into()), Value::Text("medium".into())),
+            (Value::Text("expiry".into()), Value::Integer(expiry.into())),
+            (Value::Text("ticket_id".into()), Value::Text(tag.into())),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&payload, &mut buf).unwrap();
+        CoseSign1Builder::new()
+            .protected(
+                HeaderBuilder::new()
+                    .algorithm(coset::iana::Algorithm::EdDSA)
+                    .build(),
+            )
+            .payload(buf)
+            .create_signature(b"", |_| vec![0u8; 64])
+            .build()
+            .to_vec()
+            .unwrap()
+    }
+
+    let driver = Arc::new(MockLibvirtDriver::new());
+    let tmp = tempfile::tempdir().unwrap();
+    let lc1 = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
+
+    let t1 = ticket_with_expiry("tk-day1", 1_800_086_400);
+    let mut o1 = order("reb-2265");
+    o1.cose_ticket = serde_bytes::ByteBuf::from(t1.clone());
+    let vm = lc1.launch(o1).await.unwrap();
+    let (first_cid, _) = lc1.ticket_for_vm(&vm).unwrap();
+
+    // Agent restart within 24h: re-adopted handle preserves full COSE ticket +
+    // expiry check passes before 24h and fails at/after 24h.
+    let lc2 = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
+    assert_eq!(lc2.readopt_running().await.unwrap(), 1);
+    assert_eq!(
+        lc2.check_vm_cached_ticket(&vm, 1_800_010_000),
+        Some(Ok(ValidCachedTicket {
+            cid: first_cid,
+            cose_ticket: t1,
+            expiry: 1_800_086_400,
+        }))
+    );
+    assert_eq!(
+        lc2.check_vm_cached_ticket(&vm, 1_800_086_400),
+        Some(Err(CachedTicketError::TicketExpired {
+            expiry: 1_800_086_400,
+            now_unix: 1_800_086_400,
+        }))
+    );
+
+    // Past 24h: guest resets, reboot-watcher leaves domain ShutOff; vali
+    // dispatches a relaunch with a fresh 24h ticket.
+    driver.force_all_to_state(DomainState::ShutOff).unwrap();
+    assert_eq!(lc2.tenant_domain_liveness(&vm).await, DomainLiveness::Down);
+    assert!(!lc2.stopped_by_guest(&vm));
+
+    let t2 = ticket_with_expiry("tk-day2", 1_800_172_800);
+    let mut o2 = order("reb-2265");
+    o2.cose_ticket = serde_bytes::ByteBuf::from(t2.clone());
+    lc2.launch(o2).await.unwrap();
+    let (_, cached_t2) = lc2.ticket_for_vm(&vm).unwrap();
+    assert_eq!(cached_t2, t2);
+    assert!(matches!(
+        lc2.check_vm_cached_ticket(&vm, 1_800_090_000),
+        Some(Ok(ValidCachedTicket {
+            expiry: 1_800_172_800,
+            ..
+        }))
+    ));
+
+    // If a subsequent relaunch reclaims a ShutOff handle and fails before the
+    // new domain promotes (e.g. digest failure), the stale adoption sidecar
+    // from the previous incarnation must already be forgotten rather than left
+    // on disk with the old ticket.
+    driver.force_all_to_state(DomainState::ShutOff).unwrap();
+    let failing_lc = CvmLifecycle::new_with_poll(
+        driver.clone(),
+        Arc::new(MockLaunchDigest::failing()),
+        HostResources {
+            total_cpus: 16,
+            total_memory_mb: 65536,
+            total_disk_gb: 0,
+        },
+        Duration::from_millis(1),
+        5,
+    )
+    .skip_state_disk_provision_for_tests()
+    .with_state_disk_root(tmp.path().to_path_buf());
+    // Seed a handle via launch on lc2 was persisted at tmp/adopt/reb-2265.json;
+    // re-adopt while Running, flip ShutOff, then attempt failing relaunch.
+    driver.force_all_to_state(DomainState::Running).unwrap();
+    assert_eq!(failing_lc.readopt_running().await.unwrap(), 1);
+    assert!(tmp.path().join("adopt").join("reb-2265.json").exists());
+    driver.force_all_to_state(DomainState::ShutOff).unwrap();
+    let mut o3 = order("reb-2265");
+    o3.cose_ticket = serde_bytes::ByteBuf::from(ticket_with_expiry("tk-day3", 1_800_259_200));
+    assert!(failing_lc.launch(o3).await.is_err());
+    assert!(
+        !tmp.path().join("adopt").join("reb-2265.json").exists(),
+        "reclaiming a stale ShutOff handle must unlink the old adopt snapshot"
+    );
 }

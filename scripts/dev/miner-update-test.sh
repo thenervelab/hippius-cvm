@@ -325,7 +325,7 @@ setup v2025.01.08 v2025.01.09 48; echo inactive >"$SB/sysd/state"; echo 0 >"$SB/
 check "agent stopped by an operator: refused, not started" bash -c "[ $RC = 1 ] && [ ! -e '$SB/kills' ] && ! grep -q 'systemctl start' '$SB/calls'"
 
 setup v2025.01.08 v2025.01.09 48
-cp /bin/sleep "$SB/qemu-system-x86_64"; "$SB/qemu-system-x86_64" 30 & QPID=$!
+printf '#!/usr/bin/python3\nimport time; time.sleep(30)\n' >"$SB/qemu-system-x86_64"; chmod 0755 "$SB/qemu-system-x86_64"; "$SB/qemu-system-x86_64" </dev/null & QPID=$!
 echo "$QPID" >"$SB/cgroup/system.slice/hippius-miner-agent.service/cgroup.procs"; run_update; kill "$QPID" 2>/dev/null || true
 check "QEMU inside the agent's cgroup: refused" bash -c "[ $RC = 1 ] && grep -q 'QEMU pid' '$SB/journal' && [ ! -e '$SB/kills' ]"
 
@@ -403,7 +403,7 @@ check "virsh cannot list domains: refused before the swap" bash -c "[ $RC = 1 ] 
 
 setup v2025.01.08 v2025.01.09 48
 mkdir -p "$SB/cgroup/system.slice/hippius-miner-agent.service/nested"
-cp /bin/sleep "$SB/qemu-system-x86_64"; "$SB/qemu-system-x86_64" 30 & QPID=$!
+printf '#!/usr/bin/python3\nimport time; time.sleep(30)\n' >"$SB/qemu-system-x86_64"; chmod 0755 "$SB/qemu-system-x86_64"; "$SB/qemu-system-x86_64" </dev/null & QPID=$!
 echo "$QPID" >"$SB/cgroup/system.slice/hippius-miner-agent.service/nested/cgroup.procs"; run_update; kill "$QPID" 2>/dev/null || true
 check "QEMU in a NESTED cgroup of the agent: refused" bash -c "[ $RC = 1 ] && grep -q 'QEMU pid' '$SB/journal' && [ ! -e '$SB/kills' ]"
 

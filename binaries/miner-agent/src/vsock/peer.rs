@@ -28,9 +28,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::error::{MinerAgentError, Result};
 use crate::lifecycle::VmId;
+
+/// Post-release grace window during which a booting sandbox CVM's initramfs
+/// may still call `/v1/kbs/volume-stamp/confirm` before its KBS vsock access
+/// is permanently sealed (`MED-2`; `6–8 GiB` wipe takes `~6s`, so `45s`
+/// gives >5x headroom while sealing immediately on `/v1/kbs/volume-stamp/confirm`).
+pub const SANDBOX_KBS_RELEASE_WINDOW: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone, Copy)]
+struct SandboxKbsState {
+    sealed: bool,
+    seal_after: Option<Instant>,
+}
 
 /// Lowest CID assignable to a guest. `0` (hypervisor), `1` (local) and
 /// `2` (host) are reserved by the AF_VSOCK ABI.
@@ -81,6 +94,16 @@ struct CidState {
     /// wrong either: releasing one FREES it (a collision with an orphan
     /// surfaces at `create_domain`, which burns it there).
     pending_create: HashSet<u32>,
+    /// Confidential sandbox CIDs (`MED-2`): denied on every host vsock
+    /// listener except `:19266`, where `/v1/lifecycle/stopped` stays open
+    /// and KBS boot-release paths seal permanently after volume-stamp
+    /// confirm or `45s` post-release.
+    sandbox_cids: HashMap<u32, SandboxKbsState>,
+    /// Singleton blackbox host-attestor Infra CIDs (`DomainProfile::Infra`):
+    /// the ONLY CIDs positively authorized to speak to the `host_challenge`
+    /// and `host_relay` vsock listeners (so an unknown / unrecovered CID
+    /// after a partial startup failure is also refused fail-closed).
+    infra_cids: HashSet<u32>,
 }
 
 /// Who a CID belongs to, as far as the allocator can vouch.
@@ -140,8 +163,21 @@ impl CidAllocator {
     /// AF_VSOCK identity. Fail-closed (`VsockCid("exhausted")`) when no
     /// CID in the range is free.
     pub fn allocate(&self, vm_id: &VmId) -> Result<u32> {
+        self.allocate_for(vm_id, false)
+    }
+
+    /// Assign a CID to `vm_id`, recording `is_sandbox` atomically so even
+    /// an unverified / pending-create sandbox CID is locked down before
+    /// QEMU starts (`MED-2`).
+    pub fn allocate_for(&self, vm_id: &VmId, is_sandbox: bool) -> Result<u32> {
         let mut state = self.lock()?;
         if let Some(&cid) = state.by_vm.get(vm_id) {
+            if is_sandbox {
+                state.sandbox_cids.entry(cid).or_insert(SandboxKbsState {
+                    sealed: false,
+                    seal_after: None,
+                });
+            }
             return Ok(cid);
         }
         // Lowest free CID in range, skipping any `burned` by a prior
@@ -153,6 +189,26 @@ impl CidAllocator {
         state.by_vm.insert(vm_id.clone(), cid);
         state.by_cid.insert(cid, vm_id.clone());
         state.pending_create.insert(cid);
+        if is_sandbox {
+            state.sandbox_cids.insert(
+                cid,
+                SandboxKbsState {
+                    sealed: false,
+                    seal_after: None,
+                },
+            );
+            state.infra_cids.remove(&cid);
+        } else {
+            state.sandbox_cids.remove(&cid);
+        }
+        Ok(cid)
+    }
+
+    /// Assign a CID to the singleton diskless Infra host-attestor CVM,
+    /// positively authorizing it for `host_challenge` and `host_relay`.
+    pub fn allocate_infra(&self, vm_id: &VmId) -> Result<u32> {
+        let cid = self.allocate_for(vm_id, false)?;
+        self.lock()?.infra_cids.insert(cid);
         Ok(cid)
     }
 
@@ -170,10 +226,14 @@ impl CidAllocator {
         if state.by_vm.get(vm_id) == Some(&bad_cid) {
             state.by_vm.remove(vm_id);
         }
+        let mut was_sandbox = None;
+        let mut was_infra = false;
         if state.by_cid.get(&bad_cid) == Some(vm_id) {
             state.by_cid.remove(&bad_cid);
             state.unverified.remove(&bad_cid);
             state.pending_create.remove(&bad_cid);
+            was_sandbox = state.sandbox_cids.remove(&bad_cid);
+            was_infra = state.infra_cids.remove(&bad_cid);
         }
         // Fresh lowest free non-burned CID — unverified until created, like
         // any fresh allocation.
@@ -183,6 +243,12 @@ impl CidAllocator {
         state.by_vm.insert(vm_id.clone(), cid);
         state.by_cid.insert(cid, vm_id.clone());
         state.pending_create.insert(cid);
+        if let Some(sbx) = was_sandbox {
+            state.sandbox_cids.insert(cid, sbx);
+        }
+        if was_infra {
+            state.infra_cids.insert(cid);
+        }
         Ok(cid)
     }
 
@@ -197,6 +263,8 @@ impl CidAllocator {
         if let Some(cid) = state.by_vm.remove(vm_id) {
             state.by_cid.remove(&cid);
             state.pending_create.remove(&cid);
+            state.sandbox_cids.remove(&cid);
+            state.infra_cids.remove(&cid);
             if state.unverified.remove(&cid) {
                 state.burned.insert(cid);
             }
@@ -244,6 +312,41 @@ impl CidAllocator {
         Ok(())
     }
 
+    /// [`Self::reserve`] / [`Self::reserve_unverified`] for startup
+    /// re-adoption, marking a re-adopted sandbox CID with KBS access
+    /// ALREADY sealed (user code is already running in a surviving domain),
+    /// or a re-adopted Infra CID as positively authorized for host-attestor
+    /// vsock ports.
+    pub fn reserve_adopted(
+        &self,
+        vm_id: &VmId,
+        cid: u32,
+        verified: bool,
+        is_sandbox: bool,
+        is_infra: bool,
+    ) -> Result<()> {
+        if verified {
+            self.reserve(vm_id, cid)?;
+        } else {
+            self.reserve_unverified(vm_id, cid)?;
+        }
+        let mut state = self.lock()?;
+        if is_sandbox {
+            state.sandbox_cids.insert(
+                cid,
+                SandboxKbsState {
+                    sealed: true,
+                    seal_after: None,
+                },
+            );
+            state.infra_cids.remove(&cid);
+        } else if is_infra {
+            state.infra_cids.insert(cid);
+            state.sandbox_cids.remove(&cid);
+        }
+        Ok(())
+    }
+
     /// The live domain XML confirmed `vm_id` runs on `cid`. Returns false
     /// (no change) unless `vm_id` holds exactly `cid`.
     pub fn mark_verified(&self, vm_id: &VmId, cid: u32) -> Result<bool> {
@@ -282,6 +385,8 @@ impl CidAllocator {
         // still holds is a cross-tenant attribution.
         state.by_cid.remove(&held);
         state.unverified.remove(&held);
+        let was_sandbox = state.sandbox_cids.remove(&held);
+        let was_infra = state.infra_cids.remove(&held);
         state.burned.insert(held);
         // `live` is bound to THIS guest (the caller observed the domain
         // running with it), so any earlier collision burn of it was this
@@ -290,7 +395,72 @@ impl CidAllocator {
         state.by_vm.insert(vm_id.clone(), live);
         state.by_cid.insert(live, vm_id.clone());
         state.unverified.remove(&live);
+        if let Some(sbx) = was_sandbox {
+            state.sandbox_cids.insert(live, sbx);
+        }
+        if was_infra {
+            state.infra_cids.insert(live);
+        }
         Ok(())
+    }
+
+    /// `true` when `cid` belongs to a confidential sandbox VM (`Verified`
+    /// or `Unverified` / `pending_create` alike — fail-closed `true` on a
+    /// poisoned lock).
+    pub fn is_sandbox_cid(&self, cid: u32) -> bool {
+        self.lock()
+            .map_or(true, |state| state.sandbox_cids.contains_key(&cid))
+    }
+
+    /// `true` ONLY when `cid` belongs to a currently tracked Infra
+    /// host-attestor CVM (`DomainProfile::Infra` — fail-closed `false` on
+    /// a poisoned lock, sandbox CID, tenant CID, or unknown/unadopted CID).
+    pub fn is_infra_cid(&self, cid: u32) -> bool {
+        self.lock().is_ok_and(|state| {
+            state.infra_cids.contains(&cid) && !state.sandbox_cids.contains_key(&cid)
+        })
+    }
+
+    /// Whether `cid` may forward a KBS boot-release request at `now`.
+    /// Non-sandbox CIDs return `true`; sandbox CIDs return `false` once
+    /// sealed by `/v1/kbs/volume-stamp/confirm` or after `45s` post-release.
+    pub fn sandbox_kbs_allowed(&self, cid: u32, now: Instant) -> bool {
+        let Ok(mut state) = self.lock() else {
+            return false;
+        };
+        let Some(sbx) = state.sandbox_cids.get_mut(&cid) else {
+            return true;
+        };
+        if sbx.sealed {
+            return false;
+        }
+        if sbx.seal_after.is_some_and(|deadline| now >= deadline) {
+            sbx.sealed = true;
+            return false;
+        }
+        true
+    }
+
+    /// Arm the `45s` post-release KBS deadline for a sandbox CID when
+    /// `/v1/kbs/release` returns `2xx`.
+    pub fn note_sandbox_kbs_release_ok(&self, cid: u32, now: Instant) {
+        if let Ok(mut state) = self.lock() {
+            if let Some(sbx) = state.sandbox_cids.get_mut(&cid) {
+                if !sbx.sealed && sbx.seal_after.is_none() {
+                    sbx.seal_after = Some(now + SANDBOX_KBS_RELEASE_WINDOW);
+                }
+            }
+        }
+    }
+
+    /// Permanently seal KBS access for `cid` (called immediately when
+    /// `/v1/kbs/volume-stamp/confirm` completes on a sandbox CID).
+    pub fn seal_sandbox_kbs(&self, cid: u32) {
+        if let Ok(mut state) = self.lock() {
+            if let Some(sbx) = state.sandbox_cids.get_mut(&cid) {
+                sbx.sealed = true;
+            }
+        }
     }
 
     /// Who `cid` belongs to — distinguishing a verified owner from one

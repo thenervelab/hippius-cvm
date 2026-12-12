@@ -28,6 +28,10 @@ so a fixed key + fixed body yields a byte-exact signed envelope.
 | `signed_heartbeat_v6.cbor` | **Frozen output** — the signed `v6` envelope, same test key. |
 | `heartbeat_body_v7.cbor` | **Frozen output** — the `v7` (storage-report) body: the `v6` tuple + `kat_heartbeat_v7()`'s pools, dedicated disks and storage-config revision. |
 | `signed_heartbeat_v7.cbor` | **Frozen output** — the signed `v7` envelope, same test key. |
+| `heartbeat_body_v8.cbor` | **Frozen output** — the `v8` (host-software) body: the `v7` tuple + `kat_heartbeat_v8()`'s host kernel / OS texts. |
+| `signed_heartbeat_v8.cbor` | **Frozen output** — the signed `v8` envelope, same test key. |
+| `heartbeat_body_v9.cbor` | **Frozen output** — the `v9` (guest-firmware) body: the `v8` tuple + `kat_heartbeat_v9()`'s two advertised firmwares. |
+| `signed_heartbeat_v9.cbor` | **Frozen output** — the signed `v9` envelope, same test key. |
 
 ## Pinned input tuple
 
@@ -94,4 +98,18 @@ The `v7` pair likewise:
 ```bash
 cargo test -p hippius-types --test heartbeat_kat \
     regenerate_v7_vectors -- --ignored --exact
+```
+
+The `v8` pair likewise:
+
+```bash
+cargo test -p hippius-types --test heartbeat_kat \
+    regenerate_v8_vectors -- --ignored --exact
+```
+
+The `v9` pair likewise:
+
+```bash
+cargo test -p hippius-types --test heartbeat_kat \
+    regenerate_v9_vectors -- --ignored --exact
 ```

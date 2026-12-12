@@ -34,6 +34,8 @@ use crate::identity::MinerIdentity;
 use crate::lifecycle::{CvmLifecycle, CvmPhase};
 use crate::sev_asid::AsidSource;
 
+use super::guest_firmware::GuestFirmwareSource;
+use super::host_software::HostSoftwareSource;
 use super::metrics::MetricsSource;
 
 /// A crash-safe, monotonic on-disk counter for the heartbeat
@@ -132,7 +134,7 @@ pub struct HeartbeatBuilder {
     metrics: Arc<dyn MetricsSource>,
     /// When set, [`build`](Self::build) emits the `v3` capacity
     /// heartbeat; `None` keeps the periodic heartbeat `v1`
-    /// (`[heartbeat] schema_capacity = false`, the default).
+    /// (`[heartbeat] schema_capacity = false`).
     capacity: Option<CapacityDeclarer>,
     /// When set (with `capacity`), [`build`](Self::build) emits the `v4`
     /// disk heartbeat instead (`[heartbeat] schema_disk = true`).
@@ -149,12 +151,27 @@ pub struct HeartbeatBuilder {
     /// [`build`](Self::build) emits the `v7` heartbeat carrying the
     /// storage report (`[heartbeat] emit_pools = true`).
     storage: Option<Arc<dyn StorageSource>>,
+    /// When set (on top of a storage report), [`build`](Self::build)
+    /// emits the `v8` heartbeat carrying the self-reported host software
+    /// (`[heartbeat] emit_host_software = true`).
+    host_software: Option<Arc<dyn HostSoftwareSource>>,
+    /// When set (on top of the host software), [`build`](Self::build)
+    /// emits the `v9` heartbeat advertising the guest firmwares
+    /// (`[heartbeat] emit_guest_firmwares = true`).
+    guest_firmwares: Option<Arc<dyn GuestFirmwareSource>>,
+    /// Set while a guest-firmware read runs, like `storage_inflight`.
+    firmware_inflight: Arc<std::sync::atomic::AtomicBool>,
     /// How long [`build`](Self::build) waits for the storage report.
     storage_timeout: std::time::Duration,
     /// Set while a storage read runs. A read past the timeout keeps its
     /// blocking thread; the next builds skip the report until it returns,
     /// so a host read stuck for good holds one thread, not one per beat.
     storage_inflight: Arc<std::sync::atomic::AtomicBool>,
+    /// When set and no storage report is configured, the v8/v9 parts ride
+    /// on vali's "storage not reported" marker
+    /// ([`super::storage_marker`]), but only while this says vali
+    /// announced it. Otherwise the heartbeat stays `v6`.
+    storage_marker: Option<super::StorageMarkerCapability>,
 }
 
 /// Clears the in-flight flag when the storage read ends (or panics).
@@ -315,9 +332,22 @@ impl HeartbeatBuilder {
             host_health: None,
             agent_version: None,
             storage: None,
+            host_software: None,
+            guest_firmwares: None,
+            firmware_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             storage_timeout: STORAGE_READ_TIMEOUT,
             storage_inflight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            storage_marker: None,
         }
+    }
+
+    /// Send the v8/v9 parts without a storage report, on vali's "storage
+    /// not reported" marker, while `capability` says vali announced it
+    /// (`[heartbeat] emit_pools` off). Ignored when a storage report is
+    /// configured ([`with_storage_report`](Self::with_storage_report)).
+    pub fn with_storage_marker(mut self, capability: super::StorageMarkerCapability) -> Self {
+        self.storage_marker = Some(capability);
+        self
     }
 
     /// Opt into the `v3` capacity heartbeat (`[heartbeat]
@@ -371,6 +401,33 @@ impl HeartbeatBuilder {
     /// on the storage report.
     pub fn with_storage_report(mut self, source: Arc<dyn StorageSource>) -> Self {
         self.storage = Some(source);
+        self
+    }
+
+    /// Opt into the `v8` heartbeat (`[heartbeat] emit_host_software =
+    /// true`), carrying the host's kernel release and OS. Requires
+    /// `schema_agent_version` (`v6`); when `emit_pools` (`v7`) is off, `v8`
+    /// rides on the `"storage not reported"` marker once `vali` announces
+    /// that capability, and otherwise stays `v6`.
+    ///
+    /// The source sanitizes every value; one the schema would still refuse
+    /// degrades the heartbeat to `v7` rather than failing the build.
+    pub fn with_host_software(mut self, source: Arc<dyn HostSoftwareSource>) -> Self {
+        self.host_software = Some(source);
+        self
+    }
+
+    /// Opt into the `v9` heartbeat (`[heartbeat] emit_guest_firmwares =
+    /// true`), advertising the guest firmware files this host holds. `v9`
+    /// is a superset of `v8`, so a beat without the host software stays
+    /// what it would have been (the config refuses `emit_guest_firmwares`
+    /// without `emit_host_software`).
+    ///
+    /// The read runs on a blocking thread, bounded like the storage
+    /// report; one that times out, panics or yields a list the schema
+    /// refuses degrades the heartbeat to `v8`.
+    pub fn with_guest_firmwares(mut self, source: Arc<dyn GuestFirmwareSource>) -> Self {
+        self.guest_firmwares = Some(source);
         self
     }
 
@@ -437,19 +494,62 @@ impl HeartbeatBuilder {
                     }
                     _ => None,
                 };
+                // No storage report configured: the v8/v9 parts ride on
+                // vali's "storage not reported" marker, only while vali
+                // announces it understands it. A configured report that
+                // failed stays `v6` (never the marker in its place).
+                let marker = self.storage.is_none()
+                    && self.host_software.is_some()
+                    && self
+                        .storage_marker
+                        .as_ref()
+                        .is_some_and(super::StorageMarkerCapability::announced);
+                let storage = if marker {
+                    Some(super::storage_marker::not_reported())
+                } else {
+                    storage
+                };
                 heartbeat = match (
                     self.agent_version
                         .as_deref()
                         .filter(|v| is_valid_agent_version(v)),
                     storage,
                 ) {
-                    (Some(version), Some(storage)) => heartbeat.with_storage(
-                        capacity,
-                        disk,
-                        host_health,
-                        version.to_string(),
-                        storage,
-                    ),
+                    (Some(version), Some(storage)) => match self.host_software_declaration() {
+                        Some(host_software) => match self.guest_firmware_list().await {
+                            Some(firmwares) => heartbeat.with_guest_firmwares(
+                                capacity,
+                                disk,
+                                host_health,
+                                version.to_string(),
+                                storage,
+                                host_software,
+                                firmwares,
+                            ),
+                            None => heartbeat.with_host_software(
+                                capacity,
+                                disk,
+                                host_health,
+                                version.to_string(),
+                                storage,
+                                host_software,
+                            ),
+                        },
+                        // The marker alone carries nothing: `v6`.
+                        None if marker => heartbeat.with_agent_version(
+                            capacity,
+                            disk,
+                            host_health,
+                            version.to_string(),
+                        ),
+                        None => heartbeat.with_storage(
+                            capacity,
+                            disk,
+                            host_health,
+                            version.to_string(),
+                            storage,
+                        ),
+                    },
                     (Some(version), None) => heartbeat.with_agent_version(
                         capacity,
                         disk,
@@ -466,6 +566,65 @@ impl HeartbeatBuilder {
             (None, _, _) => {}
         }
         self.sign(heartbeat)
+    }
+
+    /// The `v8` host software, when enabled and well-formed. Its source
+    /// reads two small files (`/proc`, `/etc`), so it runs inline.
+    fn host_software_declaration(
+        &self,
+    ) -> Option<hippius_types::heartbeat::HostSoftwareDeclaration> {
+        let declaration = self.host_software.as_ref()?.read();
+        if declaration.is_valid() {
+            Some(declaration)
+        } else {
+            eprintln!(
+                "hippius-miner-agent: heartbeat: host software refused by the schema, \
+                 emitting v7"
+            );
+            None
+        }
+    }
+
+    /// The `v9` guest-firmware list, when enabled and well-formed. Hashing
+    /// reads files, so it runs on a blocking thread under the storage
+    /// bound; `None` (emit `v8`) on a timeout, a panic, a previous read
+    /// still running, or a list the schema refuses.
+    async fn guest_firmware_list(
+        &self,
+    ) -> Option<Vec<hippius_types::guest_firmware::GuestFirmware>> {
+        let source = Arc::clone(self.guest_firmwares.as_ref()?);
+        if self
+            .firmware_inflight
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            eprintln!(
+                "hippius-miner-agent: heartbeat: previous guest-firmware read still running, \
+                 emitting v8"
+            );
+            return None;
+        }
+        let guard = InflightGuard(Arc::clone(&self.firmware_inflight));
+        let read = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            source.read()
+        });
+        match tokio::time::timeout(self.storage_timeout, read).await {
+            Ok(Ok(list)) if hippius_types::guest_firmware::validate(&list).is_ok() => Some(list),
+            Ok(Ok(_)) => {
+                eprintln!(
+                    "hippius-miner-agent: heartbeat: guest firmwares refused by the schema, \
+                     emitting v8"
+                );
+                None
+            }
+            Ok(Err(_)) => None,
+            Err(_) => {
+                eprintln!(
+                    "hippius-miner-agent: heartbeat: guest-firmware read timed out, emitting v8"
+                );
+                None
+            }
+        }
     }
 
     /// Build + sign ONE `v2` graceful-exit heartbeat (transport (B)).
@@ -551,6 +710,8 @@ impl HeartbeatBuilder {
             host_health: HostHealthDeclaration::default(),
             agent_version: String::new(),
             storage: Default::default(),
+            host_software: Default::default(),
+            guest_firmwares: Vec::new(),
         })
     }
 
@@ -1115,6 +1276,372 @@ mod tests {
         assert_eq!(int(&map, "schema_version"), Some(5));
     }
 
+    struct FixedHostSoftware(hippius_types::heartbeat::HostSoftwareDeclaration);
+    impl HostSoftwareSource for FixedHostSoftware {
+        fn read(&self) -> hippius_types::heartbeat::HostSoftwareDeclaration {
+            self.0.clone()
+        }
+    }
+
+    fn host_software() -> hippius_types::heartbeat::HostSoftwareDeclaration {
+        hippius_types::heartbeat::HostSoftwareDeclaration {
+            kernel_release: "6.8.0-147-generic".into(),
+            os: "Ubuntu 26.04 LTS".into(),
+            os_version_id: "26.04".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn with_the_host_software_the_periodic_heartbeat_is_v8() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let b = v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_storage_report(Arc::new(FixedStorage(one_pool_report())))
+            .with_host_software(Arc::new(FixedHostSoftware(host_software())));
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(8));
+        assert_eq!(map.len(), 30);
+        assert_eq!(
+            text(&map, "host_kernel_release").as_deref(),
+            Some("6.8.0-147-generic")
+        );
+        assert_eq!(text(&map, "host_os").as_deref(), Some("Ubuntu 26.04 LTS"));
+        assert_eq!(text(&map, "host_os_version_id").as_deref(), Some("26.04"));
+        assert_eq!(text(&map, "agent_version").as_deref(), Some("v1.2.3"));
+        assert_eq!(int(&map, "storage_config_revision"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn host_software_the_schema_refuses_degrades_to_v7() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let mut bad = host_software();
+        bad.os = "x".repeat(hippius_types::heartbeat::MAX_HOST_SOFTWARE_LEN + 1);
+        let b = v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_storage_report(Arc::new(FixedStorage(one_pool_report())))
+            .with_host_software(Arc::new(FixedHostSoftware(bad)));
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(7));
+        assert_eq!(text(&map, "host_os"), None);
+    }
+
+    #[tokio::test]
+    async fn host_software_without_a_storage_report_stays_v6() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let mut bad_storage = one_pool_report();
+        bad_storage.disk_pools.clear();
+        for b in [
+            v5_builder()
+                .with_agent_version("v1.2.3".into())
+                .with_host_software(Arc::new(FixedHostSoftware(host_software()))),
+            v5_builder()
+                .with_agent_version("v1.2.3".into())
+                .with_storage_report(Arc::new(FixedStorage(bad_storage.clone())))
+                .with_host_software(Arc::new(FixedHostSoftware(host_software()))),
+        ] {
+            let map = body_map(&b.build(&mut seq).await.unwrap().body);
+            assert_eq!(int(&map, "schema_version"), Some(6));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_real_host_software_source_builds_a_valid_v8() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        std::fs::write(dir.path().join("osrelease"), "6.8.0-147-generic\n").unwrap();
+        std::fs::write(
+            dir.path().join("os-release"),
+            "PRETTY_NAME=\"Ubuntu\u{1b}[2J 26.04\"\nVERSION_ID=\"26.04\"\n",
+        )
+        .unwrap();
+        let source = super::super::host_software::SysHostSoftwareSource {
+            kernel_release: dir.path().join("osrelease"),
+            os_release: vec![dir.path().join("os-release")],
+        };
+        let b = v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_storage_report(Arc::new(FixedStorage(one_pool_report())))
+            .with_host_software(Arc::new(source));
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(8));
+        assert_eq!(text(&map, "host_os").as_deref(), Some("Ubuntu?[2J 26.04"));
+    }
+
+    struct FixedFirmwares(Vec<hippius_types::guest_firmware::GuestFirmware>);
+    impl GuestFirmwareSource for FixedFirmwares {
+        fn read(&self) -> Vec<hippius_types::guest_firmware::GuestFirmware> {
+            self.0.clone()
+        }
+    }
+
+    fn firmware(path: &str) -> hippius_types::guest_firmware::GuestFirmware {
+        hippius_types::guest_firmware::GuestFirmware {
+            path: path.into(),
+            sha256: "ab".repeat(32),
+        }
+    }
+
+    fn v8_builder() -> HeartbeatBuilder {
+        v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_storage_report(Arc::new(FixedStorage(one_pool_report())))
+            .with_host_software(Arc::new(FixedHostSoftware(host_software())))
+    }
+
+    /// v8/v9 configured WITHOUT a storage report: they ride on vali's
+    /// "storage not reported" marker, gated on `capability`.
+    fn marker_builder(capability: &crate::heartbeat::StorageMarkerCapability) -> HeartbeatBuilder {
+        v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_host_software(Arc::new(FixedHostSoftware(host_software())))
+            .with_guest_firmwares(Arc::new(FixedFirmwares(vec![firmware(
+                "/var/lib/hippius-miner/ovmf.fd",
+            )])))
+            .with_storage_marker(capability.clone())
+    }
+
+    const ANNOUNCED: &[u8] =
+        br#"{"created":true,"capabilities":["heartbeat-storage-not-reported"]}"#;
+
+    #[tokio::test]
+    async fn a_vali_that_does_not_announce_the_marker_never_gets_it() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let capability = crate::heartbeat::StorageMarkerCapability::new();
+        let b = marker_builder(&capability);
+        // Nothing heard from vali yet, then today's response (no field).
+        for body in [None, Some(&br#"{"created":true}"#[..])] {
+            if let Some(body) = body {
+                capability.observe(body);
+            }
+            let map = body_map(&b.build(&mut seq).await.unwrap().body);
+            assert_eq!(int(&map, "schema_version"), Some(6));
+            assert_eq!(int(&map, "storage_config_revision"), None);
+            assert!(firmware_paths(&map).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn once_vali_announces_it_the_v9_parts_ride_on_the_marker() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let capability = crate::heartbeat::StorageMarkerCapability::new();
+        let b = marker_builder(&capability);
+        capability.observe(ANNOUNCED);
+        let signed = b.build(&mut seq).await.unwrap();
+        let map = body_map(&signed.body);
+        assert_eq!(int(&map, "schema_version"), Some(9));
+        assert_eq!(
+            int(&map, "storage_config_revision"),
+            Some(i128::from(u64::MAX))
+        );
+        assert_eq!(
+            firmware_paths(&map),
+            Some(vec!["/var/lib/hippius-miner/ovmf.fd".to_string()])
+        );
+        // The wire storage part is exactly the marker.
+        let entries: Vec<_> = map
+            .iter()
+            .map(|(k, v)| (ciborium::value::Value::Text(k.clone()), v.clone()))
+            .collect();
+        assert_eq!(
+            hippius_types::storage_report::StorageReport::from_entries(&entries).unwrap(),
+            crate::heartbeat::storage_marker::not_reported()
+        );
+        // A vali rolled back below #1980 stops announcing: back to v6.
+        capability.observe(br#"{"created":true}"#);
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(6));
+    }
+
+    #[tokio::test]
+    async fn a_configured_storage_report_is_never_replaced_by_the_marker() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let capability = crate::heartbeat::StorageMarkerCapability::new();
+        capability.observe(ANNOUNCED);
+        let b = v8_builder().with_storage_marker(capability.clone());
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(8));
+        assert_eq!(int(&map, "storage_config_revision"), Some(0));
+        // …nor when that report fails: v6, never the marker.
+        let failing = v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_storage_report(Arc::new(FixedStorage(
+                hippius_types::storage_report::StorageReport {
+                    disk_pools: Vec::new(),
+                    dedicated_disks: Vec::new(),
+                    storage_config_revision: 0,
+                },
+            )))
+            .with_host_software(Arc::new(FixedHostSoftware(host_software())))
+            .with_storage_marker(capability);
+        let map = body_map(&failing.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(6));
+    }
+
+    #[tokio::test]
+    async fn the_marker_without_host_software_is_v6() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let capability = crate::heartbeat::StorageMarkerCapability::new();
+        capability.observe(ANNOUNCED);
+        let mut bad = host_software();
+        bad.os = "x".repeat(hippius_types::heartbeat::MAX_HOST_SOFTWARE_LEN + 1);
+        let b = v5_builder()
+            .with_agent_version("v1.2.3".into())
+            .with_host_software(Arc::new(FixedHostSoftware(bad)))
+            .with_storage_marker(capability);
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(6));
+    }
+
+    fn firmware_paths(map: &[(String, ciborium::value::Value)]) -> Option<Vec<String>> {
+        map.iter()
+            .find(|(k, _)| k == "guest_firmwares")
+            .map(|(_, v)| match v {
+                ciborium::value::Value::Array(items) => items
+                    .iter()
+                    .map(|item| match item {
+                        ciborium::value::Value::Map(e) => e
+                            .iter()
+                            .find_map(|(k, v)| match (k, v) {
+                                (
+                                    ciborium::value::Value::Text(k),
+                                    ciborium::value::Value::Text(v),
+                                ) if k == "path" => Some(v.clone()),
+                                _ => None,
+                            })
+                            .unwrap(),
+                        _ => panic!("firmware is not a map"),
+                    })
+                    .collect(),
+                _ => panic!("guest_firmwares is not an array"),
+            })
+    }
+
+    #[tokio::test]
+    async fn with_guest_firmwares_the_periodic_heartbeat_is_v9() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let b = v8_builder().with_guest_firmwares(Arc::new(FixedFirmwares(vec![
+            firmware("/var/lib/hippius-miner/ovmf-static-acpi.fd"),
+            firmware("/var/lib/hippius-miner/ovmf.fd"),
+        ])));
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(9));
+        assert_eq!(map.len(), 31);
+        assert_eq!(
+            firmware_paths(&map).unwrap(),
+            vec![
+                "/var/lib/hippius-miner/ovmf-static-acpi.fd".to_string(),
+                "/var/lib/hippius-miner/ovmf.fd".to_string(),
+            ]
+        );
+        assert_eq!(text(&map, "host_os").as_deref(), Some("Ubuntu 26.04 LTS"));
+    }
+
+    #[tokio::test]
+    async fn no_firmware_is_still_a_v9_with_an_empty_list() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let b = v8_builder().with_guest_firmwares(Arc::new(FixedFirmwares(Vec::new())));
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(9));
+        assert_eq!(firmware_paths(&map), Some(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn a_firmware_list_the_schema_refuses_degrades_to_v8() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let nine: Vec<_> = (0..=hippius_types::guest_firmware::MAX_GUEST_FIRMWARES)
+            .map(|i| firmware(&format!("/f/ovmf-{i}.fd")))
+            .collect();
+        for list in [
+            nine,
+            vec![firmware("/b.fd"), firmware("/a.fd")],
+            vec![firmware("relative.fd")],
+        ] {
+            let b = v8_builder().with_guest_firmwares(Arc::new(FixedFirmwares(list)));
+            let map = body_map(&b.build(&mut seq).await.unwrap().body);
+            assert_eq!(int(&map, "schema_version"), Some(8));
+            assert_eq!(firmware_paths(&map), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn guest_firmwares_without_the_host_software_never_emit_v9() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let src = || Arc::new(FixedFirmwares(vec![firmware("/a.fd")]));
+        for (b, version) in [
+            (
+                v5_builder()
+                    .with_agent_version("v1.2.3".into())
+                    .with_storage_report(Arc::new(FixedStorage(one_pool_report())))
+                    .with_guest_firmwares(src()),
+                7,
+            ),
+            (
+                v5_builder()
+                    .with_agent_version("v1.2.3".into())
+                    .with_guest_firmwares(src()),
+                6,
+            ),
+        ] {
+            let map = body_map(&b.build(&mut seq).await.unwrap().body);
+            assert_eq!(int(&map, "schema_version"), Some(version));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_firmware_read_degrades_to_v8() {
+        struct Slow;
+        impl GuestFirmwareSource for Slow {
+            fn read(&self) -> Vec<hippius_types::guest_firmware::GuestFirmware> {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Vec::new()
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let mut b = v8_builder().with_guest_firmwares(Arc::new(Slow));
+        b.storage_timeout = std::time::Duration::from_millis(100);
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(8));
+        // The read still running blocks the next beat's read too: v8 again.
+        let map = body_map(&b.build(&mut seq).await.unwrap().body);
+        assert_eq!(int(&map, "schema_version"), Some(8));
+    }
+
+    #[tokio::test]
+    async fn the_real_firmware_source_builds_a_valid_v9() {
+        let dir = tempdir().unwrap();
+        let mut seq = SequenceStore::open(&dir.path().join("hb.seq")).unwrap();
+        let fw = dir.path().join("fw");
+        std::fs::create_dir(&fw).unwrap();
+        std::fs::write(fw.join("ovmf.fd"), b"legacy").unwrap();
+        let glob = super::super::guest_firmware::FirmwareGlob::parse(&format!(
+            "{}/ovmf*.fd",
+            fw.display()
+        ))
+        .unwrap();
+        let b = v8_builder().with_guest_firmwares(Arc::new(
+            super::super::guest_firmware::FileGuestFirmwareSource::new(vec![glob]),
+        ));
+        let signed = b.build(&mut seq).await.unwrap();
+        let map = body_map(&signed.body);
+        assert_eq!(int(&map, "schema_version"), Some(9));
+        assert_eq!(
+            firmware_paths(&map).unwrap(),
+            vec![format!("{}/ovmf.fd", fw.display())]
+        );
+    }
+
     #[test]
     fn the_v4_disk_figures_are_the_default_pools_alone() {
         use crate::config::{
@@ -1345,6 +1872,8 @@ mod tests {
             host_health: HostHealthDeclaration::default(),
             agent_version: String::new(),
             storage: Default::default(),
+            host_software: Default::default(),
+            guest_firmwares: Vec::new(),
         }
     }
 }

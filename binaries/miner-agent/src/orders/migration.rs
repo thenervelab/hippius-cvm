@@ -1303,7 +1303,7 @@ async fn fetch_artifact_once(
         .get(url)
         .send()
         .await
-        .map_err(|e| fetch_failure(format!("send: {e}")))?;
+        .map_err(|e| fetch_failure(format!("send: {}", e.without_url())))?;
     let status = resp.status();
     if !status.is_success() {
         let permanent = status.is_client_error()
@@ -1318,7 +1318,7 @@ async fn fetch_artifact_once(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| fetch_failure(format!("body: {e}")))?;
+        .map_err(|e| fetch_failure(format!("body: {}", e.without_url())))?;
     let actual = Sha256::digest(&bytes);
     if actual.as_slice() != expected.as_slice() {
         // SECURITY: a sha mismatch means the bytes are NOT the measured

@@ -312,11 +312,11 @@ pub struct AdminVolumeStampReportResponse {
 /// the `state`/`audit`/`evidence` emptyDirs inside its Kata CVM). So a
 /// config change lands in the ConfigMap and the running process keeps
 /// its old value INDEFINITELY, while ArgoCD reports `Synced` +
-/// `Healthy`. On 2026-08-13 the suppressed-confirm anti-rollback gate
-/// was raised `0 → 3`, merged and synced; the rendered ConfigMap read
-/// `max_unconfirmed_releases = 3` while the 152-minute-old process was
-/// still running with the gate DISABLED. Only asking the process itself
-/// caught it.
+/// `Healthy`. For example, raising the suppressed-confirm anti-rollback
+/// gate (`0 → 3`), merged and synced, leaves the rendered ConfigMap
+/// reading `max_unconfirmed_releases = 3` while a process started before
+/// the change still runs with the gate DISABLED. Only asking the process
+/// itself catches it.
 ///
 /// `GET /v1/admin/volume-stamp` already answers that one question
 /// (`configured_bound`). This is the generalisation: one read-only

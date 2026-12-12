@@ -31,9 +31,12 @@
 //! opaquely; vali verifies it against the out-of-band-registered key.
 
 pub mod builder;
+pub mod guest_firmware;
+pub mod host_software;
 pub mod metrics;
 pub mod pusher;
 pub mod queue;
+pub mod storage_marker;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,9 +49,11 @@ pub use builder::{
 };
 pub use metrics::{HostMetrics, MetricsSource, MockMetricsSource, ProcMetricsSource};
 pub use pusher::{
-    build_edge_mtls_client, run_pusher, HeartbeatClient, PushOutcome, ReqwestHeartbeatClient,
+    build_edge_mtls_client, run_pusher, run_pusher_gated, HeartbeatClient, PushOutcome,
+    ReqwestHeartbeatClient,
 };
 pub use queue::HeartbeatQueue;
+pub use storage_marker::{StorageMarkerCapability, STORAGE_NOT_REPORTED_REVISION};
 
 // Re-export the wire types so callers depend on one module.
 pub use hippius_types::heartbeat::{MinerHeartbeat, SignedMinerHeartbeat};

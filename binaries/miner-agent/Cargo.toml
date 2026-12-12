@@ -29,7 +29,7 @@ default = []
 # digest` fails closed (`cvm-launch-digest/feature-disabled`).
 snp = ["dep:sev"]
 # `prod-root` (RA-N6) — forward to the UKI-fetch library's prod-root gate:
-# a production miner-agent image built with this feature MUST supply the
+# a miner-agent image built for production with this feature MUST supply the
 # real §22 root pubkey via `HIPPIUS_PROVENANCE_ROOT_PUBKEY` or the build
 # fails closed (no dev-placeholder fallback). Off by default; the operator
 # turns it on once the §22 signing ceremony + #80 image-store wiring land.

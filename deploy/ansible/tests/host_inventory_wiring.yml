@@ -251,7 +251,13 @@
     - name: Nothing to say about them
       ansible.builtin.assert:
         that:
-          - verify.stderr | trim == ''
+          - >-
+            (verify.stderr.splitlines()
+             | reject('search', '^/usr/lib/systemd/system/.*: Support for option CPUAccounting= has been removed and it is ignored$')
+             | map('trim')
+             | reject('equalto', '')
+             | list
+             | length) == 0
         fail_msg: "{{ verify.stderr }}"
       when: analyze.rc == 0
 

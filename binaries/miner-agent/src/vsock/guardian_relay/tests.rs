@@ -5,6 +5,7 @@ use hippius_types::guardian::{
     GuardianNonceRequest, LaunchRecipe, DENY_SIG_DOMAIN, GUARDIAN_NONCE_PATH,
     GUARDIAN_RELEASE_PATH, GUARDIAN_STAMP_CONFIRM_PATH,
 };
+use hippius_types::kbs_vsock::KbsProxyRequest;
 use serde_bytes::ByteBuf;
 
 use super::*;
@@ -154,16 +155,25 @@ fn relay(
     )
 }
 
-fn frame(path: &str, body: &[u8]) -> Vec<u8> {
-    let req = KbsProxyRequest {
+fn request(path: &str, body: &[u8]) -> KbsProxyRequest {
+    KbsProxyRequest {
         path: path.into(),
         body: ByteBuf::from(body.to_vec()),
-    };
-    let mut cbor = Vec::new();
-    ciborium::ser::into_writer(&req, &mut cbor).unwrap();
+    }
+}
+
+fn frame_bytes(cbor: &[u8]) -> Vec<u8> {
     let mut out = (cbor.len() as u32).to_be_bytes().to_vec();
     out.extend(cbor);
     out
+}
+
+fn frame(path: &str, body: &[u8]) -> Vec<u8> {
+    frame_bytes(&request(path, body).encode().unwrap())
+}
+
+fn legacy_frame(path: &str, body: &[u8]) -> Vec<u8> {
+    frame_bytes(&request(path, body).encode_legacy().unwrap())
 }
 
 /// Run one connection from `cid` sending `raw`; return the outcome and
@@ -173,6 +183,16 @@ async fn exchange_raw(
     cid: u32,
     raw: Vec<u8>,
 ) -> (GuardianRelayOutcome, Option<KbsProxyResponse>) {
+    let (outcome, bytes) = exchange_response_bytes(relay, cid, raw).await;
+    let response = bytes.map(|bytes| KbsProxyResponse::decode(&bytes).unwrap());
+    (outcome, response)
+}
+
+async fn exchange_response_bytes(
+    relay: &GuardianRelay,
+    cid: u32,
+    raw: Vec<u8>,
+) -> (GuardianRelayOutcome, Option<Vec<u8>>) {
     let (mut guest, host) = tokio::io::duplex(256 * 1024);
     guest.write_all(&raw).await.unwrap();
     // The guest has said everything: EOF, as a real one-shot client.
@@ -185,7 +205,7 @@ async fn exchange_raw(
     }
     let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
     assert_eq!(len, buf.len() - 4);
-    (outcome, Some(ciborium::de::from_reader(&buf[4..]).unwrap()))
+    (outcome, Some(buf[4..].to_vec()))
 }
 
 async fn exchange(
@@ -231,6 +251,92 @@ async fn every_allowed_path_is_forwarded_verbatim_to_the_cids_guardian() {
             vec![(EP_A.to_string(), path.to_string(), b"opaque-cbor".to_vec())]
         );
     }
+}
+
+#[tokio::test]
+async fn every_legacy_allowed_path_gets_an_exact_legacy_forwarded_response() {
+    for path in GUARDIAN_ALLOWED_PATHS {
+        let g = FakeGuardian::answering(Ok((200, b"guardian-says".to_vec())));
+        let r = relay(FakeRoutes::one(5, "vm-a", EP_A), g.clone(), None);
+        let (outcome, bytes) =
+            exchange_response_bytes(&r, 5, legacy_frame(path, b"opaque-cbor")).await;
+        assert_eq!(outcome, GuardianRelayOutcome::Forwarded { status: 200 });
+        let bytes = bytes.unwrap();
+        let expected = KbsProxyResponse {
+            status: 200,
+            body: ByteBuf::from(b"guardian-says".to_vec()),
+        }
+        .encode_legacy()
+        .unwrap();
+        assert_eq!(bytes, expected, "{path}");
+        assert!(KbsProxyResponse::decode(&bytes).is_err(), "{path}");
+        assert_eq!(
+            g.calls(),
+            vec![(EP_A.to_string(), path.to_string(), b"opaque-cbor".to_vec())],
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_recipe_and_local_refusals_mirror_the_request_representation() {
+    let g = FakeGuardian::answering(Ok((200, vec![])));
+    let r = relay(FakeRoutes::one(5, "vm-a", EP_A), g.clone(), None);
+    let (outcome, bytes) =
+        exchange_response_bytes(&r, 5, legacy_frame(GUARDIAN_RECIPE_PATH, b"")).await;
+    assert_eq!(outcome, GuardianRelayOutcome::Recipe);
+    let bytes = bytes.unwrap();
+    assert!(KbsProxyResponse::decode(&bytes).is_err());
+    let response = KbsProxyResponse::decode_legacy(&bytes).unwrap();
+    assert_eq!(response.status, 200);
+    let decoded: LaunchRecipe = decode_canonical(&response.body).unwrap();
+    assert_eq!(decoded, recipe(EP_A));
+
+    let (outcome, bytes) =
+        exchange_response_bytes(&r, 5, legacy_frame("/v1/guardian/not-allowed", b"")).await;
+    assert_eq!(
+        outcome,
+        GuardianRelayOutcome::Answered {
+            class: relay_answer::PATH_FORBIDDEN.1,
+            why: "path",
+        }
+    );
+    let response = KbsProxyResponse::decode_legacy(&bytes.unwrap()).unwrap();
+    assert_eq!(response.status, 403);
+    assert_eq!(
+        response.body.as_slice(),
+        relay_answer::PATH_FORBIDDEN.1.as_bytes()
+    );
+    assert!(g.calls().is_empty());
+}
+
+#[tokio::test]
+async fn legacy_dial_errors_are_mirrored_and_malformed_legacy_is_not_dialed() {
+    let g = FakeGuardian::answering(Err(DialError::Timeout));
+    let r = relay(FakeRoutes::one(5, "vm-a", EP_A), g.clone(), None);
+    let (outcome, bytes) =
+        exchange_response_bytes(&r, 5, legacy_frame(GUARDIAN_RELEASE_PATH, b"body")).await;
+    assert_eq!(
+        outcome,
+        GuardianRelayOutcome::Answered {
+            class: relay_answer::TIMEOUT.1,
+            why: "dial",
+        }
+    );
+    let response = KbsProxyResponse::decode_legacy(&bytes.unwrap()).unwrap();
+    assert_eq!(response.body.as_slice(), relay_answer::TIMEOUT.1.as_bytes());
+    assert_eq!(g.calls().len(), 1);
+
+    let mut malformed = request(GUARDIAN_NONCE_PATH, b"").encode_legacy().unwrap();
+    malformed.push(0);
+    let (outcome, bytes) = exchange_response_bytes(&r, 5, frame_bytes(&malformed)).await;
+    assert_eq!(outcome, GuardianRelayOutcome::Dropped("decode"));
+    assert!(bytes.is_none());
+    assert_eq!(
+        g.calls().len(),
+        1,
+        "the malformed request was not forwarded"
+    );
 }
 
 #[tokio::test]
@@ -1235,4 +1341,45 @@ async fn the_production_dialer_never_dials_a_host_local_endpoint() {
     }
     assert!(!server.is_finished());
     server.abort();
+}
+
+#[tokio::test]
+async fn sandbox_cid_is_dropped_at_admit_before_reading_any_frame() {
+    use tokio::io::AsyncWriteExt;
+
+    // Even if a route source had a route for `cid`, `GuardianRelay::admit`
+    // checks `!is_sandbox_cid` up front (both Unverified and Verified) and
+    // drops the connection on port 0x4B47 without reading or dialling.
+    let alloc = Arc::new(CidAllocator::new());
+    let vm = VmId::new("sbx-guardian-1").unwrap();
+    let cid = alloc.allocate_for(&vm, true).unwrap();
+
+    let guardian = FakeGuardian::answering(Ok((200, vec![0xa0])));
+    let r = relay(
+        FakeRoutes::one(cid, "sbx-guardian-1", EP_A),
+        guardian.clone(),
+        None,
+    )
+    .with_cid_allocator(Arc::clone(&alloc));
+
+    // Unverified sandbox CID: rejected immediately at admit.
+    assert_eq!(r.admit(cid).err(), Some("sandbox-cid"));
+    let (mut client1, server1) = tokio::io::duplex(4096);
+    client1.write_all(&[0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
+    assert_eq!(
+        serve_guardian_conn(server1, &r, cid).await,
+        GuardianRelayOutcome::Dropped("sandbox-cid")
+    );
+    assert!(guardian.calls().is_empty());
+
+    // Verified sandbox CID: also rejected immediately at admit.
+    assert!(alloc.mark_verified(&vm, cid).unwrap());
+    assert_eq!(r.admit(cid).err(), Some("sandbox-cid"));
+    let (mut client2, server2) = tokio::io::duplex(4096);
+    client2.write_all(&[0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
+    assert_eq!(
+        serve_guardian_conn(server2, &r, cid).await,
+        GuardianRelayOutcome::Dropped("sandbox-cid")
+    );
+    assert!(guardian.calls().is_empty());
 }

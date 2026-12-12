@@ -103,6 +103,8 @@ fn kat_heartbeat() -> MinerHeartbeat {
         host_health: hippius_types::heartbeat::HostHealthDeclaration::default(),
         agent_version: String::new(),
         storage: Default::default(),
+        host_software: Default::default(),
+        guest_firmwares: Vec::new(),
     }
 }
 

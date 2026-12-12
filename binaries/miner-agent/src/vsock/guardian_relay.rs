@@ -6,8 +6,11 @@
 //! it dials this relay on `vsock://2:`[`GUARDIAN_VSOCK_PORT`] and the
 //! miner-agent POSTs the request to the guardian over the host's network
 //! (typically a NetBird address). Same framing as the KBS relay: one
-//! length-prefixed CBOR [`KbsProxyRequest`] `{path, body}` in, one
-//! [`KbsProxyResponse`] `{status, body}` out, per connection.
+//! length-prefixed canonical CBOR [`KbsProxyRequest`] `{body, path}` in, one
+//! canonical CBOR [`KbsProxyResponse`] `{body, status}` out, per connection.
+//! During mixed-version rollout the exact legacy struct-order envelopes
+//! `{path, body}` / `{status, body}` are also accepted and mirrored; generic
+//! canonical decoding remains strict and has no compatibility fallback.
 //!
 //! ## Trust
 //!
@@ -61,12 +64,15 @@ use hippius_types::guardian::{
     GUARDIAN_ALLOWED_PATHS, GUARDIAN_MAX_REQUEST_BYTES, GUARDIAN_MAX_RESPONSE_BYTES,
     GUARDIAN_RECIPE_PATH, GUARDIAN_VSOCK_PORT,
 };
-use hippius_types::kbs_vsock::{KbsProxyRequest, KbsProxyResponse};
+use hippius_types::kbs_vsock::KbsProxyResponse;
 use hippius_types::vm_progress::{GuardianWaitReason, VmProgressMilestone};
 use serde_bytes::ByteBuf;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::kbs_proxy::CustodyRelayGate;
+use super::kbs_proxy::{
+    decode_request, encode_response, CustodyRelayGate, ProxyWireRepresentation,
+};
+use super::peer::CidAllocator;
 use super::vm_progress::VmProgressSink;
 use crate::lifecycle::guardian::{
     endpoint_host_allowed, ip_allowed, is_local_address, RouteBinding, SMTP_PORT,
@@ -99,11 +105,20 @@ const MAX_REQUEST_FRAME: usize = GUARDIAN_MAX_REQUEST_BYTES + 1024;
 /// Production: [`CvmLifecycle`]. The `Err` is a static class for the log.
 pub trait GuardianRouteSource: Send + Sync {
     fn route_for_cid(&self, cid: u32) -> Result<RouteBinding, &'static str>;
+
+    /// `true` when `cid` belongs to a confidential sandbox VM (`N5`).
+    fn is_sandbox_cid(&self, _cid: u32) -> bool {
+        false
+    }
 }
 
 impl GuardianRouteSource for CvmLifecycle {
     fn route_for_cid(&self, cid: u32) -> Result<RouteBinding, &'static str> {
         self.guardian_route_for_cid(cid)
+    }
+
+    fn is_sandbox_cid(&self, cid: u32) -> bool {
+        self.cid_allocator().is_sandbox_cid(cid)
     }
 }
 
@@ -365,6 +380,10 @@ pub struct GuardianRelay {
     pub dialer: Arc<dyn GuardianDialer>,
     /// The shared, fail-open boot-progress sink. `None` ⇒ no reporting.
     pub progress: Option<Arc<dyn VmProgressSink>>,
+    /// Direct CID allocator handle so port `0x4B47` (`GUARDIAN_VSOCK_PORT`)
+    /// rejects any sandbox CID (`Verified` or `Unverified`) at accept/admit
+    /// before reading a single byte, independent of `routes` (`N5`).
+    pub allocator: Option<Arc<CidAllocator>>,
     pub limiter: ProgressLimiter,
     pub forwards: CustodyRelayGate,
     inflight: InflightMap,
@@ -380,19 +399,37 @@ impl GuardianRelay {
             routes,
             dialer,
             progress,
+            allocator: None,
             limiter: ProgressLimiter::new(),
             forwards: CustodyRelayGate::with_rate(FORWARD_BURST, FORWARD_REFILL_EVERY),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Accept-time gate, BEFORE a single byte is read: the CID must
-    /// resolve to a current customer-keys VM ([`GuardianRouteSource`]) and
-    /// that VM must have a free in-flight slot. Anything else is dropped
-    /// unread, so a CID with no route — or a VM already holding
-    /// [`MAX_INFLIGHT_PER_VM`] connections — cannot park sockets on the
-    /// relay (slowloris).
+    /// Attach the shared [`CidAllocator`] for direct `!is_sandbox_cid`
+    /// enforcement at `0x4B47` accept/admission (`N5`).
+    pub fn with_cid_allocator(mut self, allocator: Arc<CidAllocator>) -> Self {
+        self.allocator = Some(allocator);
+        self
+    }
+
+    fn is_sandbox_cid(&self, src_cid: u32) -> bool {
+        self.allocator
+            .as_ref()
+            .is_some_and(|a| a.is_sandbox_cid(src_cid))
+            || self.routes.is_sandbox_cid(src_cid)
+    }
+
+    /// Accept-time gate, BEFORE a single byte is read: the CID must NOT be
+    /// a sandbox CID (`!is_sandbox_cid`), must resolve to a current
+    /// customer-keys VM ([`GuardianRouteSource`]), and that VM must have a
+    /// free in-flight slot. Anything else is dropped unread, so a CID with
+    /// no route — or a VM already holding [`MAX_INFLIGHT_PER_VM`]
+    /// connections — cannot park sockets on the relay (slowloris).
     pub fn admit(&self, src_cid: u32) -> Result<Admission, &'static str> {
+        if self.is_sandbox_cid(src_cid) {
+            return Err("sandbox-cid");
+        }
         let binding = self.routes.route_for_cid(src_cid)?;
         let key = binding.vm_id.as_str().to_string();
         let mut map = self.inflight.lock().map_err(|_| "inflight-lock")?;
@@ -496,42 +533,85 @@ where
         Ok(Err(class)) => return GuardianRelayOutcome::Dropped(class),
         Err(_) => return GuardianRelayOutcome::Dropped("read-timeout"),
     };
-    let req: KbsProxyRequest = match ciborium::de::from_reader(&frame[..]) {
-        Ok(r) => r,
-        Err(_) => return GuardianRelayOutcome::Dropped("decode"),
+    let (req, representation) = match decode_request(&frame) {
+        Ok(decoded) => decoded,
+        Err(()) => return GuardianRelayOutcome::Dropped("decode"),
     };
     let is_recipe = req.path == GUARDIAN_RECIPE_PATH;
     if !is_recipe && !is_guardian_allowed_path(&req.path) {
-        return answer(&mut stream, relay_answer::PATH_FORBIDDEN, "path").await;
+        return answer(
+            &mut stream,
+            relay_answer::PATH_FORBIDDEN,
+            "path",
+            representation,
+        )
+        .await;
     }
     if req.body.len() > GUARDIAN_MAX_REQUEST_BYTES {
-        return answer(&mut stream, relay_answer::REQUEST_TOO_LARGE, "body").await;
+        return answer(
+            &mut stream,
+            relay_answer::REQUEST_TOO_LARGE,
+            "body",
+            representation,
+        )
+        .await;
     }
     // Re-resolved AFTER the request is read — as close to the dial as
     // possible — and required to be the SAME VM on the SAME domain
     // incarnation that was admitted: a CID whose owner changed while the
     // guest was sending is refused, never routed to the new owner's
     // guardian with the old guest's bytes.
+    if relay.is_sandbox_cid(src_cid) {
+        return answer(
+            &mut stream,
+            relay_answer::NO_GUARDIAN,
+            "sandbox-cid",
+            representation,
+        )
+        .await;
+    }
     let now = match relay.routes.route_for_cid(src_cid) {
         Ok(b) => b,
-        Err(why) => return answer(&mut stream, relay_answer::NO_GUARDIAN, why).await,
+        Err(why) => {
+            return answer(&mut stream, relay_answer::NO_GUARDIAN, why, representation).await;
+        }
     };
     let pinned = admission.binding();
     if now.vm_id != pinned.vm_id || now.domain != pinned.domain {
-        return answer(&mut stream, relay_answer::NO_GUARDIAN, "cid-owner-changed").await;
+        return answer(
+            &mut stream,
+            relay_answer::NO_GUARDIAN,
+            "cid-owner-changed",
+            representation,
+        )
+        .await;
     }
     let RouteBinding { vm_id, route, .. } = now;
     if is_recipe {
         return match encode_canonical(&route.recipe) {
-            Ok(cbor) => match write_response(&mut stream, 200, cbor).await {
+            Ok(cbor) => match write_response(&mut stream, 200, cbor, representation).await {
                 Ok(()) => GuardianRelayOutcome::Recipe,
                 Err(class) => GuardianRelayOutcome::Dropped(class),
             },
-            Err(_) => answer(&mut stream, relay_answer::NO_RECIPE, "encode").await,
+            Err(_) => {
+                answer(
+                    &mut stream,
+                    relay_answer::NO_RECIPE,
+                    "encode",
+                    representation,
+                )
+                .await
+            }
         };
     }
     if !relay.forwards.try_acquire(vm_id.as_str(), Instant::now()) {
-        return answer(&mut stream, relay_answer::RATE_LIMITED, "rate").await;
+        return answer(
+            &mut stream,
+            relay_answer::RATE_LIMITED,
+            "rate",
+            representation,
+        )
+        .await;
     }
     let (status, body) = match relay
         .dialer
@@ -550,7 +630,7 @@ where
                 }
             };
             relay.report_waiting(&vm_id, reason);
-            return answer(&mut stream, ans, "dial").await;
+            return answer(&mut stream, ans, "dial", representation).await;
         }
     };
     if let Some(reason) = denial_reason(&body) {
@@ -558,7 +638,7 @@ where
     } else if !(200..300).contains(&status) {
         relay.report_waiting(&vm_id, GuardianWaitReason::BadResponse);
     }
-    match write_response(&mut stream, status, body).await {
+    match write_response(&mut stream, status, body, representation).await {
         Ok(()) => GuardianRelayOutcome::Forwarded { status },
         Err(class) => GuardianRelayOutcome::Dropped(class),
     }
@@ -568,17 +648,23 @@ async fn answer<S>(
     stream: &mut S,
     (status, class): (u16, &'static str),
     why: &'static str,
+    representation: ProxyWireRepresentation,
 ) -> GuardianRelayOutcome
 where
     S: AsyncWrite + Unpin,
 {
-    match write_response(stream, status, class.as_bytes().to_vec()).await {
+    match write_response(stream, status, class.as_bytes().to_vec(), representation).await {
         Ok(()) => GuardianRelayOutcome::Answered { class, why },
         Err(c) => GuardianRelayOutcome::Dropped(c),
     }
 }
 
-async fn write_response<S>(stream: &mut S, status: u16, body: Vec<u8>) -> Result<(), &'static str>
+async fn write_response<S>(
+    stream: &mut S,
+    status: u16,
+    body: Vec<u8>,
+    representation: ProxyWireRepresentation,
+) -> Result<(), &'static str>
 where
     S: AsyncWrite + Unpin,
 {
@@ -586,8 +672,7 @@ where
         status,
         body: ByteBuf::from(body),
     };
-    let mut frame = Vec::new();
-    ciborium::ser::into_writer(&resp, &mut frame).map_err(|_| "encode")?;
+    let frame = encode_response(&resp, representation).map_err(|()| "encode")?;
     let len = u32::try_from(frame.len()).map_err(|_| "oversize")?;
     stream
         .write_all(&len.to_be_bytes())
@@ -686,11 +771,16 @@ pub async fn run_guardian_relay_listener(
                         continue;
                     }
                 };
+                let src_cid = addr.cid();
+                if relay.is_sandbox_cid(src_cid) {
+                    log_outcome(src_cid, &GuardianRelayOutcome::Dropped("sandbox-cid"));
+                    drop(stream);
+                    continue;
+                }
                 let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
                     drop(stream);
                     continue;
                 };
-                let src_cid = addr.cid();
                 let admission = match relay.admit(src_cid) {
                     Ok(a) => a,
                     Err(why) => {

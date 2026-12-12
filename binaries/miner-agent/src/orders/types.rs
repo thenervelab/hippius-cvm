@@ -407,9 +407,9 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// How a tenant NIC is wired (`docs/design/egress-and-bandwidth.md`
-/// §6.1, §7). Present at all, the tap gets the deterministic name
-/// `hvt<cid>` and libvirt's `clean-traffic` filter (no MAC, IP or ARP
-/// spoofing; the IP is learned from the DHCP lease).
+/// §6.1, §7). Present at all, the tap gets a deterministic name
+/// (`hvt<cid>`, or `hvs<cid>` on `sandbox_bridge`) and libvirt's
+/// `clean-traffic` filter (no MAC, IP or ARP spoofing).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetSpec {
@@ -421,6 +421,11 @@ pub struct NetSpec {
     /// isolated guests.
     #[serde(default, skip_serializing_if = "is_false")]
     pub isolate: bool,
+    /// Attach to the dedicated `hippius-sandbox` libvirt network
+    /// (`virbr-sbx`, `192.168.123.1/24`, tap `hvs<cid>`), completely
+    /// separated at L2 from legacy VMs on `virbr0`. Requires `isolate`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sandbox_bridge: bool,
 }
 
 /// A request to stop a running tenant CVM.
@@ -1018,6 +1023,10 @@ pub struct NetEndpoint {
     pub port: u16,
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 /// The host-wide guest network policy (`net-policy`), see
 /// `docs/design/egress-and-bandwidth.md` §7.
 ///
@@ -1025,13 +1034,16 @@ pub struct NetEndpoint {
 /// and the same one with other content ([`crate::netpolicy`]). A
 /// rollback is a higher revision. `not_after_unix` is the policy's own
 /// expiry; vali re-sends within it, so it is left out of the content
-/// hash. `uplink_hint` is the only optional field and is not encoded when
-/// absent.
+/// hash. `uplink_hint`, zero `policy_version` and empty `blocked_ipv4`
+/// are omitted when absent so v1 hashes stay byte-identical.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetPolicyOrder {
     pub revision: u64,
     pub not_after_unix: u64,
+    /// Schema version: `0` or `1` = legacy/v1, `2` = v2.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub policy_version: u32,
     /// vali's region code, `[a-z0-9-]`.
     pub region: String,
     pub mode: NetPolicyMode,
@@ -1048,8 +1060,12 @@ pub struct NetPolicyOrder {
     pub nb_control: Vec<NetEndpoint>,
     /// Per-tap DNS budget, packets per second.
     pub dns_limit_pps: u32,
-    /// VMs exempt from the outbound TCP 25 drop.
+    /// VMs exempt from the outbound TCP `{ 25, 465, 587, 2525 }` drop.
     pub smtp_allowed_vms: Vec<VmId>,
+    /// Public IPv4 addresses or canonical public IPv4 CIDRs denied on
+    /// guest egress (`@blocked_v4`, `guest-hippius-infra`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_ipv4: Vec<String>,
     /// Per-VM cap in Mbit/s, keyed by VM id.
     pub vm_caps: std::collections::BTreeMap<String, u32>,
 }
@@ -1428,18 +1444,29 @@ mod tests {
         with_net.net = Some(NetSpec {
             cap_mbps: Some(250),
             isolate: true,
+            sandbox_bridge: false,
         });
         let back: LaunchOrder = ciborium::de::from_reader(encode(&with_net).as_slice()).unwrap();
         assert_eq!(back.net, with_net.net);
         with_net.net = Some(NetSpec {
             cap_mbps: None,
             isolate: false,
+            sandbox_bridge: false,
         });
         let bytes = encode(&with_net);
         assert!(!bytes.windows(7).any(|w| w == b"isolate"));
         assert!(!bytes.windows(8).any(|w| w == b"cap_mbps"));
+        assert!(!bytes.windows(14).any(|w| w == b"sandbox_bridge"));
         let back: LaunchOrder = ciborium::de::from_reader(bytes.as_slice()).unwrap();
         assert_eq!(back.net, with_net.net);
+        with_net.net = Some(NetSpec {
+            cap_mbps: Some(50),
+            isolate: true,
+            sandbox_bridge: true,
+        });
+        let sbx_back: LaunchOrder =
+            ciborium::de::from_reader(encode(&with_net).as_slice()).unwrap();
+        assert_eq!(sbx_back.net, with_net.net);
 
         // `os_pool` (A4b): absent ⇒ not encoded, set ⇒ round-trips.
         assert!(!first.windows(7).any(|w| w == b"os_pool"));
@@ -1513,6 +1540,7 @@ mod tests {
         activate.net = Some(NetSpec {
             cap_mbps: Some(100),
             isolate: true,
+            sandbox_bridge: false,
         });
         assert_eq!(
             activate.into_launch_order().net.unwrap().cap_mbps,

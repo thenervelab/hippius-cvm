@@ -62,6 +62,7 @@ use async_trait::async_trait;
 
 use crate::lifecycle::cvm_handle::VmId;
 use crate::lifecycle::power_policy::{self, PoweroffVerdict};
+use crate::lifecycle::ticket_peek::CachedTicketError;
 use crate::lifecycle::{CvmLifecycle, TicketPushState};
 use crate::orders::OnGuestPoweroff;
 use crate::vsock::ticket_push::TicketPusher;
@@ -154,6 +155,7 @@ pub async fn run(
     eprintln!("hippius-miner-agent: reboot-watcher: up");
     let history: Arc<Mutex<RestartHistory>> = Arc::new(Mutex::new(HashMap::new()));
     let control: Arc<dyn DomainControl> = Arc::new(VirshControl);
+    let clock: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(unix_now_secs);
     let shutdown_events = tokio::spawn(run_shutdown_events(
         Arc::clone(&lifecycle),
         "virsh".into(),
@@ -171,6 +173,7 @@ pub async fn run(
                     migration: &migration,
                     history: &history,
                     control: &control,
+                    clock: &clock,
                 };
                 run_one(child, &ctx, &cancel).await;
             }
@@ -187,6 +190,13 @@ pub async fn run(
     eprintln!("hippius-miner-agent: reboot-watcher: drained");
 }
 
+/// Wall-clock now in Unix seconds — compared against `OrderTicket.expiry`.
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Wall-clock now in Unix µs — the clock QEMU stamps QMP events with.
 fn unix_now_us() -> u64 {
     std::time::SystemTime::now()
@@ -201,6 +211,7 @@ struct WatchCtx<'a> {
     migration: &'a Arc<crate::orders::MigrationStore>,
     history: &'a Arc<Mutex<RestartHistory>>,
     control: &'a Arc<dyn DomainControl>,
+    clock: &'a Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// The two libvirt calls the `Stopped` path makes — a seam so tests can
@@ -363,7 +374,7 @@ async fn handle_event_line(line: &str, ctx: &WatchCtx<'_>) {
             // A new run: what was observed of the last one no longer
             // describes this guest.
             ctx.lifecycle.guest_runs().begin_run(&vm_id, unix_now_us());
-            handle_started(&vm_id, ctx.lifecycle, ctx.pusher).await
+            handle_started(&vm_id, ctx.lifecycle, ctx.pusher, ctx.clock).await
         }
         "Stopped" => handle_stopped(&vm_id, parsed.domain, ctx).await,
         _ => {}
@@ -400,9 +411,33 @@ async fn handle_started(
     vm_id: &VmId,
     lifecycle: &Arc<CvmLifecycle>,
     pusher: &Arc<dyn TicketPusher>,
+    clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
 ) {
-    let Some((cid, cose_ticket)) = lifecycle.ticket_for_vm(vm_id) else {
-        return;
+    let now_unix = clock();
+    let (cid, cose_ticket, expiry_unix) = match lifecycle.check_vm_cached_ticket(vm_id, now_unix) {
+        None => return,
+        Some(Ok(valid)) => (valid.cid, valid.cose_ticket, valid.expiry),
+        Some(Err(err)) => {
+            lifecycle.cancel_ticket_push(vm_id);
+            match err {
+                CachedTicketError::TicketMissing => eprintln!(
+                    "hippius-miner-agent: reboot-watcher: vm={} event=Started → \
+                     cached-ticket-missing, skipping re-push",
+                    vm_id.as_str()
+                ),
+                CachedTicketError::TicketMalformed(reason) => eprintln!(
+                    "hippius-miner-agent: reboot-watcher: vm={} event=Started → \
+                     cached-ticket-invalid ({reason}), skipping re-push",
+                    vm_id.as_str()
+                ),
+                CachedTicketError::TicketExpired { expiry, now_unix } => eprintln!(
+                    "hippius-miner-agent: reboot-watcher: vm={} event=Started → \
+                     cached-ticket-expired (expiry={expiry} now={now_unix}), skipping re-push",
+                    vm_id.as_str()
+                ),
+            }
+            return;
+        }
     };
     eprintln!(
         "hippius-miner-agent: reboot-watcher: vm={} event=Started cid={cid} re-push window open",
@@ -412,13 +447,14 @@ async fn handle_started(
     // is now waiting for this ticket, which waits on that confirmation.
     lifecycle.expedite_cid_check(vm_id);
     let cancel = lifecycle.begin_ticket_push(vm_id);
+    let window = RepushWindow::new(RetrySchedule::PRODUCTION, expiry_unix, Arc::clone(clock));
     tokio::spawn(repush_ticket(
         vm_id.clone(),
         cose_ticket,
         Arc::clone(lifecycle),
         Arc::clone(pusher),
         cancel,
-        RetrySchedule::PRODUCTION,
+        window,
     ));
 }
 
@@ -439,28 +475,66 @@ impl RetrySchedule {
     };
 }
 
+/// Retry schedule paired with the ticket's Unix-seconds `expiry` and an
+/// injectable clock so a re-push loop stops immediately once the ticket
+/// expires (#2265).
+struct RepushWindow {
+    schedule: RetrySchedule,
+    expiry_unix: u64,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+impl RepushWindow {
+    fn new(
+        schedule: RetrySchedule,
+        expiry_unix: u64,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        Self {
+            schedule,
+            expiry_unix,
+            clock,
+        }
+    }
+}
+
 /// The re-push loop for one `Started` event. Ends on the first of:
-/// cancellation (stop / destroy / superseded), the VM no longer owning
-/// `cid` with this ticket, the attempt budget, or the wall-clock window
-/// — each push is bounded by the window too, since one connect loop can
-/// otherwise spin for `PUSH_TIMEOUT_SECS`.
+/// cancellation (stop / destroy / superseded), ticket expiry, the VM no
+/// longer owning `cid` with this ticket, the attempt budget, or the
+/// wall-clock window — each push is bounded by both the retry window and
+/// the ticket's remaining lifetime.
 async fn repush_ticket(
     vm_id: VmId,
     cose_ticket: Vec<u8>,
     lifecycle: Arc<CvmLifecycle>,
     pusher: Arc<dyn TicketPusher>,
     cancel: CancellationToken,
-    schedule: RetrySchedule,
+    window: RepushWindow,
 ) {
     // However the loop ends, this task is no longer trying: cancelling its
     // own (still registered) token is what tells `ticket_lost` so.
     let _no_longer_trying = cancel.clone().drop_guard();
-    let deadline = tokio::time::Instant::now() + schedule.window;
+    let deadline = tokio::time::Instant::now() + window.schedule.window;
     let mut last_cid = 0u32;
-    for attempt in 1..=schedule.max_attempts {
+    for attempt in 1..=window.schedule.max_attempts {
         if cancel.is_cancelled() {
             return;
         }
+        let now_unix = (window.clock)();
+        if now_unix >= window.expiry_unix {
+            eprintln!(
+                "hippius-miner-agent: reboot-watcher: vm={} cid={last_cid} re-push stopped at \
+                 attempt={attempt}: cached ticket expired (expiry={} now={now_unix})",
+                vm_id.as_str(),
+                window.expiry_unix,
+            );
+            return;
+        }
+        let attempt_deadline = std::cmp::min(
+            deadline,
+            tokio::time::Instant::now()
+                + Duration::from_secs(window.expiry_unix.saturating_sub(now_unix)),
+        );
         // Re-resolve the VM's CURRENT cid every attempt: a launch may have
         // re-allocated it after an orphan collision, and a re-adopted cid
         // may since have been re-keyed to the live one.
@@ -475,8 +549,14 @@ async fn repush_ticket(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = tokio::time::sleep(schedule.interval) => {}
+                    _ = tokio::time::sleep_until(attempt_deadline) => {
+                        if (window.clock)() >= window.expiry_unix
+                            || tokio::time::Instant::now() >= deadline
+                        {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(window.schedule.interval) => {}
                 }
                 continue;
             }
@@ -494,8 +574,12 @@ async fn repush_ticket(
             let cancel = cancel.clone();
             let vm_id = vm_id.clone();
             let cose_ticket = cose_ticket.clone();
+            let clock = Arc::clone(&window.clock);
+            let expiry_unix = window.expiry_unix;
             move || {
-                !cancel.is_cancelled() && lifecycle.ticket_push_current(&vm_id, cid, &cose_ticket)
+                !cancel.is_cancelled()
+                    && clock() < expiry_unix
+                    && lifecycle.ticket_push_current(&vm_id, cid, &cose_ticket)
             }
         };
         let push = pusher.push_guarded(
@@ -507,7 +591,7 @@ async fn repush_ticket(
         let outcome = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            outcome = tokio::time::timeout_at(deadline, push) => outcome,
+            outcome = tokio::time::timeout_at(attempt_deadline, push) => outcome,
         };
         match outcome {
             Ok(Ok(())) => {
@@ -516,7 +600,7 @@ async fn repush_ticket(
                     "hippius-miner-agent: reboot-watcher: vm={} cid={cid} re-push \
                      attempt={attempt}/{} ok",
                     vm_id.as_str(),
-                    schedule.max_attempts,
+                    window.schedule.max_attempts,
                 )
             }
             // Before the guest listener binds the connect times out; after
@@ -526,15 +610,21 @@ async fn repush_ticket(
                 "hippius-miner-agent: reboot-watcher: vm={} cid={cid} re-push \
                  attempt={attempt}/{} failed: {err}",
                 vm_id.as_str(),
-                schedule.max_attempts,
+                window.schedule.max_attempts,
             ),
             Err(_) => break,
         }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _ = tokio::time::sleep_until(deadline) => break,
-            _ = tokio::time::sleep(schedule.interval) => {}
+            _ = tokio::time::sleep_until(attempt_deadline) => {
+                if (window.clock)() >= window.expiry_unix
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(window.schedule.interval) => {}
         }
     }
     eprintln!(
@@ -553,6 +643,7 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
         migration,
         history,
         control,
+        clock,
         ..
     } = *ctx;
     // §25 cold migration — a `migrate-quiesce` deliberately STOPS the
@@ -586,7 +677,11 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
     // ignore it. So is one the agent itself is stopping (`Stopping`
     // phase: a stop / §24 destroy in flight) — restarting it would
     // resurrect the VM being torn down.
-    if !lifecycle.restart_eligible(vm_id) {
+    //
+    // Note (#2265): check `is_tracked_running` here (not `restart_eligible`)
+    // so a `policy=stop` guest poweroff is STILL settled FIRST even when the
+    // VM ran >24 h (expired ticket) or was orphan-adopted (empty ticket).
+    if !lifecycle.is_tracked_running(vm_id) {
         return;
     }
     // The tenant's guest-poweroff policy. `restart` (or a record the agent
@@ -600,12 +695,28 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
         OnGuestPoweroff::Restart
     });
     if policy == OnGuestPoweroff::Stop {
-        if leave_stopped_after_guest_poweroff(vm_id, domain_name, lifecycle, control.as_ref()).await
+        if leave_stopped_after_guest_poweroff(
+            vm_id,
+            domain_name,
+            lifecycle,
+            control.as_ref(),
+            clock.as_ref(),
+        )
+        .await
         {
             return;
         }
     } else {
         lifecycle.guest_runs().take(vm_id);
+    }
+    // #2265: refuse a local `virsh start` when the cached `OrderTicket` is
+    // missing, malformed, or expired (`expiry <= now_unix`). Pushing an
+    // expired ticket only causes KBS HTTP 403 (`ticket: expired`). Leaving
+    // the domain `shut off` WITHOUT `stop_reason="guest-poweroff"` lets
+    // `vali`'s `reboot_recovery_once` observe `running: false`, mint a fresh
+    // 24 h `OrderTicket`, register KBS, and relaunch cleanly.
+    if !ensure_restart_ticket_usable(vm_id, lifecycle, (clock)()) {
+        return;
     }
     if !claim_restart_slot(vm_id, history) {
         eprintln!(
@@ -625,11 +736,14 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
     }
     // Re-check after the wait: a stop / §24 destroy that began while we
     // polled for shut-off owns this domain now.
-    if !lifecycle.restart_eligible(vm_id) {
+    if !lifecycle.is_tracked_running(vm_id) {
         eprintln!(
             "hippius-miner-agent: reboot-watcher: vm={} stopped by the agent meanwhile, not restarting",
             vm_id.as_str()
         );
+        return;
+    }
+    if !ensure_restart_ticket_usable(vm_id, lifecycle, (clock)()) {
         return;
     }
     // A live storage move: its copy died with QEMU (abort — the domain
@@ -649,10 +763,21 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
     // check runs the collector and the hold unit, so it runs on a task of
     // its own: other VMs' events keep flowing.
     if lifecycle.has_dedicated_record(vm_id) {
-        let (lifecycle, control) = (Arc::clone(lifecycle), Arc::clone(control));
+        let (lifecycle, control, clock) = (
+            Arc::clone(lifecycle),
+            Arc::clone(control),
+            Arc::clone(clock),
+        );
         let (vm_id, domain_name) = (vm_id.clone(), domain_name.to_string());
         tokio::spawn(async move {
-            restart_with_dedicated_disks(&vm_id, &domain_name, &lifecycle, control.as_ref()).await;
+            restart_with_dedicated_disks(
+                &vm_id,
+                &domain_name,
+                &lifecycle,
+                control.as_ref(),
+                clock.as_ref(),
+            )
+            .await;
         });
         return;
     }
@@ -660,31 +785,70 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
     // dedicated-disk launch or a destroy of it (which may not have written
     // a record yet) is in flight.
     let _dedicated_ops = lifecycle.dedicated_ops(vm_id, true).await;
-    if !lifecycle.restart_eligible(vm_id) {
+    if !lifecycle.is_tracked_running(vm_id) {
         eprintln!(
             "hippius-miner-agent: reboot-watcher: vm={} stopped by the agent meanwhile, not restarting",
             vm_id.as_str()
         );
         return;
     }
+    if !ensure_restart_ticket_usable(vm_id, lifecycle, (clock)()) {
+        return;
+    }
     start_domain(vm_id, domain_name, control.as_ref()).await;
 }
 
+/// Return `true` iff `vm_id` still holds a non-empty, parseable, unexpired
+/// cached `OrderTicket` at `now_unix`. On failure cancels any lingering
+/// re-push task and logs the structured reason so the domain stays stopped
+/// for `vali`'s control-plane relaunch (#2265).
+fn ensure_restart_ticket_usable(vm_id: &VmId, lifecycle: &CvmLifecycle, now_unix: u64) -> bool {
+    match lifecycle.check_vm_cached_ticket(vm_id, now_unix) {
+        None => false,
+        Some(Ok(_)) => true,
+        Some(Err(err)) => {
+            lifecycle.cancel_ticket_push(vm_id);
+            match err {
+                CachedTicketError::TicketMissing => eprintln!(
+                    "hippius-miner-agent: reboot-watcher: vm={} event=Stopped → \
+                     cached-ticket-missing, leaving stopped for control-plane relaunch",
+                    vm_id.as_str()
+                ),
+                CachedTicketError::TicketMalformed(reason) => eprintln!(
+                    "hippius-miner-agent: reboot-watcher: vm={} event=Stopped → \
+                     cached-ticket-invalid ({reason}), leaving stopped for control-plane relaunch",
+                    vm_id.as_str()
+                ),
+                CachedTicketError::TicketExpired { expiry, now_unix } => eprintln!(
+                    "hippius-miner-agent: reboot-watcher: vm={} event=Stopped → \
+                     cached-ticket-expired (expiry={expiry} now={now_unix}), leaving stopped for control-plane relaunch",
+                    vm_id.as_str()
+                ),
+            }
+            false
+        }
+    }
+}
+
 /// The restart of a VM with dedicated disks, under its operations lock:
-/// still ours to restart (no stop / destroy took it meanwhile), the same
-/// devices, held — then `virsh start`.
+/// still ours to restart (no stop / destroy took it meanwhile), ticket still
+/// unexpired, the same devices, held — then `virsh start`.
 async fn restart_with_dedicated_disks(
     vm_id: &VmId,
     domain_name: &str,
     lifecycle: &Arc<CvmLifecycle>,
     control: &dyn DomainControl,
+    clock: &(dyn Fn() -> u64 + Send + Sync),
 ) {
     let _dedicated_ops = lifecycle.dedicated_ops(vm_id, true).await;
-    if !lifecycle.restart_eligible(vm_id) {
+    if !lifecycle.is_tracked_running(vm_id) {
         eprintln!(
             "hippius-miner-agent: reboot-watcher: vm={} stopped by the agent meanwhile, not restarting",
             vm_id.as_str()
         );
+        return;
+    }
+    if !ensure_restart_ticket_usable(vm_id, lifecycle, clock()) {
         return;
     }
     if let Err(err) = lifecycle.check_dedicated_before_restart(vm_id).await {
@@ -724,6 +888,7 @@ async fn leave_stopped_after_guest_poweroff(
     domain_name: &str,
     lifecycle: &Arc<CvmLifecycle>,
     control: &dyn DomainControl,
+    clock: &(dyn Fn() -> u64 + Send + Sync),
 ) -> bool {
     if !wait_for_shut_off(domain_name, control).await {
         // The restart path waits again and gives up the same way.
@@ -745,13 +910,11 @@ async fn leave_stopped_after_guest_poweroff(
             false
         }
         PoweroffVerdict::StayStopped => {
-            if !lifecycle.restart_eligible(vm_id) {
+            if !lifecycle.is_tracked_running(vm_id) {
                 // A stop / §24 destroy began meanwhile and owns the domain.
                 return true;
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
+            let now = clock();
             match lifecycle.settle_guest_poweroff(vm_id, now).await {
                 Ok(()) => {
                     eprintln!(
@@ -1014,12 +1177,20 @@ mod tests {
         }
     }
 
+    /// Far-future ticket expiry used by tests that do not specifically
+    /// exercise ticket expiration (2100-01-01T00:00:00Z).
+    const TEST_TICKET_EXPIRY_UNIX: u64 = 4_102_444_800;
+
     /// A structurally valid COSE ticket (flavor `medium` ↔ 2 vCPUs, the
-    /// launch-time peek) whose bytes are unique per `tag`.
-    fn ticket(tag: &str) -> Vec<u8> {
+    /// launch-time peek) carrying an explicit `expiry` and unique `tag`.
+    fn ticket_with_expiry(tag: &str, expiry_unix: u64) -> Vec<u8> {
         let payload = Value::Map(vec![
             (Value::Text("v".into()), Value::Integer(2.into())),
             (Value::Text("flavor".into()), Value::Text("medium".into())),
+            (
+                Value::Text("expiry".into()),
+                Value::Integer(expiry_unix.into()),
+            ),
             (Value::Text("vm".into()), Value::Text(tag.into())),
         ]);
         let mut buf = Vec::new();
@@ -1035,6 +1206,10 @@ mod tests {
             .build()
             .to_vec()
             .unwrap()
+    }
+
+    fn ticket(tag: &str) -> Vec<u8> {
+        ticket_with_expiry(tag, TEST_TICKET_EXPIRY_UNIX)
     }
 
     fn order(vm: &str) -> LaunchOrder {
@@ -1086,6 +1261,10 @@ mod tests {
         )
     }
 
+    fn fast_window(schedule: RetrySchedule) -> RepushWindow {
+        RepushWindow::new(schedule, TEST_TICKET_EXPIRY_UNIX, Arc::new(unix_now_secs))
+    }
+
     /// Launch `vm` and start its re-push task exactly as `handle_started`
     /// does. Returns the CID and ticket it holds, and the task.
     async fn launch_and_repush(
@@ -1104,7 +1283,7 @@ mod tests {
             Arc::clone(lc),
             pusher,
             cancel,
-            FAST,
+            fast_window(FAST),
         ));
         (cid, t, task)
     }
@@ -1211,10 +1390,50 @@ mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(5),
-            repush_ticket(vm_id, t, lc, Arc::new(Hang), cancel, schedule),
+            repush_ticket(vm_id, t, lc, Arc::new(Hang), cancel, fast_window(schedule)),
         )
         .await
         .expect("the re-push task must end when its window closes");
+    }
+
+    #[tokio::test]
+    async fn repush_stops_immediately_when_ticket_expires_mid_window() {
+        let lc = lifecycle();
+        let expiry = 1_800_000_010u64;
+        let mut o = order("vm-exp-mid");
+        o.cose_ticket = serde_bytes::ByteBuf::from(ticket_with_expiry("vm-exp-mid", expiry));
+        let vm_id = lc.launch(o).await.unwrap();
+        let (cid, t) = lc.ticket_for_vm(&vm_id).unwrap();
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(expiry - 2));
+        let now_reader = Arc::clone(&now);
+        let clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+            Arc::new(move || now_reader.load(std::sync::atomic::Ordering::SeqCst));
+        let pusher = Arc::new(ListenerPusher::default());
+        let dyn_pusher: Arc<dyn TicketPusher> = pusher.clone();
+        let cancel = lc.begin_ticket_push(&vm_id);
+        let task = tokio::spawn(repush_ticket(
+            vm_id.clone(),
+            t,
+            Arc::clone(&lc),
+            dyn_pusher,
+            cancel,
+            RepushWindow::new(FAST, expiry, clock),
+        ));
+        // Push is spinning in connect-loop waiting for listener; advance clock
+        // past ticket expiry, then open listener: nothing may be delivered.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        now.store(expiry, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("repush_ticket must stop once ticket expires")
+            .unwrap();
+        pusher.listen(cid);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            pusher.delivered().is_empty(),
+            "expired ticket must never be delivered after crossing expiry"
+        );
+        assert!(!lc.ticket_repush_active(&vm_id));
     }
 
     #[tokio::test]
@@ -1258,7 +1477,7 @@ mod tests {
             Arc::clone(&lc),
             dyn_pusher,
             cancel,
-            FAST,
+            fast_window(FAST),
         ));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(pusher.delivered().is_empty(), "delivered while Launching");
@@ -1333,7 +1552,7 @@ mod tests {
             Arc::clone(&lc),
             dyn_pusher,
             cancel,
-            FAST,
+            fast_window(FAST),
         ));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(
@@ -1438,9 +1657,12 @@ mod tests {
             driver: Arc<MockLibvirtDriver>,
             virsh: Arc<FakeVirsh>,
             control: Arc<dyn DomainControl>,
+            listener_pusher: Arc<ListenerPusher>,
             pusher: Arc<dyn TicketPusher>,
             migration: Arc<crate::orders::MigrationStore>,
             history: Arc<Mutex<RestartHistory>>,
+            now_override: Arc<Mutex<Option<u64>>>,
+            clock: Arc<dyn Fn() -> u64 + Send + Sync>,
             _root: tempfile::TempDir,
         }
 
@@ -1477,21 +1699,50 @@ mod tests {
                     driver: driver.clone(),
                     starts: Mutex::new(Vec::new()),
                 });
+                let listener_pusher = Arc::new(ListenerPusher::default());
+                let now_override = Arc::new(Mutex::new(None));
+                let clock_state = Arc::clone(&now_override);
+                let clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+                    Arc::new(move || clock_state.lock().unwrap().unwrap_or_else(unix_now_secs));
                 Self {
                     lc,
                     control: virsh.clone(),
                     virsh,
                     driver,
-                    pusher: Arc::new(ListenerPusher::default()),
+                    pusher: listener_pusher.clone(),
+                    listener_pusher,
                     migration: Arc::new(crate::orders::MigrationStore::new()),
                     history: Arc::new(Mutex::new(HashMap::new())),
+                    now_override,
+                    clock,
                     _root: root,
                 }
+            }
+
+            fn set_now(&self, now_unix: u64) {
+                *self.now_override.lock().unwrap() = Some(now_unix);
             }
 
             async fn launch(&self, vm: &str, policy: Option<OnGuestPoweroff>) -> VmId {
                 let mut o = order(vm);
                 o.on_guest_poweroff = policy;
+                let vm_id = self.lc.launch(o).await.unwrap();
+                self.event(&format!(
+                    "event 'lifecycle' for domain 'hippius-tenant-{vm}': Started Booted"
+                ))
+                .await;
+                vm_id
+            }
+
+            async fn launch_with_expiry(
+                &self,
+                vm: &str,
+                policy: Option<OnGuestPoweroff>,
+                expiry_unix: u64,
+            ) -> VmId {
+                let mut o = order(vm);
+                o.on_guest_poweroff = policy;
+                o.cose_ticket = serde_bytes::ByteBuf::from(ticket_with_expiry(vm, expiry_unix));
                 let vm_id = self.lc.launch(o).await.unwrap();
                 self.event(&format!(
                     "event 'lifecycle' for domain 'hippius-tenant-{vm}': Started Booted"
@@ -1507,6 +1758,7 @@ mod tests {
                     migration: &self.migration,
                     history: &self.history,
                     control: &self.control,
+                    clock: &self.clock,
                 };
                 handle_event_line(line, &ctx).await;
             }
@@ -1897,6 +2149,249 @@ exec sleep 30
                 rig.lc.guest_runs().first_shutdown(&vm),
                 Some(power_policy::ShutdownCause::GuestPoweroff)
             );
+        }
+
+        // ── #2265: Cached OrderTicket expiry / missing / malformed gates ────
+
+        const ISSUE_T0: u64 = 1_800_000_000;
+        const EXPIRY_24H: u64 = ISSUE_T0 + 86_400;
+
+        #[tokio::test]
+        async fn unexpired_ticket_on_guest_reset_restarts_and_repushes_ticket() {
+            let rig = Rig::new();
+            rig.set_now(ISSUE_T0 + 3_600);
+            let vm = rig
+                .launch_with_expiry("exp-ok", Some(OnGuestPoweroff::Stop), EXPIRY_24H)
+                .await;
+            let (cid, expected_ticket) = rig.lc.ticket_for_vm(&vm).unwrap();
+            rig.guest_up(&vm);
+
+            // In-guest reboot at +2h (<24h): virsh start runs + ticket re-pushed.
+            rig.set_now(ISSUE_T0 + 7_200);
+            rig.qmp("exp-ok", REBOOT);
+            rig.stopped("exp-ok", "Shutdown").await;
+            assert_eq!(rig.starts(), 1);
+            assert!(!rig.lc.stopped_by_guest(&vm));
+
+            rig.listener_pusher.listen(cid);
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-exp-ok': Started Booted")
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(
+                rig.listener_pusher
+                    .delivered()
+                    .iter()
+                    .any(|(c, t)| *c == cid && t == &expected_ticket),
+                "restarted VM within 24h must receive its cached OrderTicket"
+            );
+            rig.lc.stop(&vm, false).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn expired_ticket_on_guest_reset_leaves_domain_stopped_for_relaunch_and_recovers() {
+            let rig = Rig::new();
+            rig.set_now(ISSUE_T0);
+            let vm = rig
+                .launch_with_expiry("exp-late", Some(OnGuestPoweroff::Stop), EXPIRY_24H)
+                .await;
+            rig.guest_up(&vm);
+
+            // Exact boundary (now == expiry) and past-expiry (now > expiry):
+            // virsh start MUST NOT run, rate-limit slot MUST NOT be claimed,
+            // domain stays Down, and stop_reason is NOT guest-poweroff.
+            rig.set_now(EXPIRY_24H);
+            rig.qmp("exp-late", REBOOT);
+            rig.stopped("exp-late", "Shutdown").await;
+            assert_eq!(
+                rig.starts(),
+                0,
+                "expired ticket must not virsh start locally"
+            );
+            assert!(
+                !rig.lc.stopped_by_guest(&vm),
+                "stop_reason must NOT be guest-poweroff so vali reboot-recovery relaunches"
+            );
+            assert_eq!(
+                rig.lc.tenant_domain_liveness(&vm).await,
+                crate::lifecycle::DomainLiveness::Down
+            );
+            assert!(
+                rig.history.lock().unwrap().get(&vm).is_none(),
+                "expired-ticket bail must not consume a restart rate-limit slot"
+            );
+
+            // An external Started while the ticket is still expired skips re-push
+            // rather than spinning for 10 minutes.
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-exp-late': Started Booted")
+                .await;
+            assert!(!rig.lc.ticket_repush_active(&vm));
+
+            // Control-plane relaunch (vali's reboot_recovery_once): fresh 24h
+            // ticket replaces the stale handle + persisted adopt sidecar.
+            let fresh_expiry = EXPIRY_24H + 86_400;
+            let fresh_bytes = ticket_with_expiry("exp-late-fresh", fresh_expiry);
+            let mut relaunch = order("exp-late");
+            relaunch.on_guest_poweroff = Some(OnGuestPoweroff::Stop);
+            relaunch.cose_ticket = serde_bytes::ByteBuf::from(fresh_bytes.clone());
+            rig.lc.launch(relaunch).await.unwrap();
+            let (new_cid, cached_after_relaunch) = rig.lc.ticket_for_vm(&vm).unwrap();
+            assert_eq!(cached_after_relaunch, fresh_bytes);
+            let persisted = crate::lifecycle::adopt::list(rig._root.path());
+            assert_eq!(persisted.len(), 1);
+            assert_eq!(
+                persisted[0].clone().into_handle().unwrap().cose_ticket,
+                fresh_bytes
+            );
+
+            // Subsequent <24h in-guest reboot now uses the fresh ticket and
+            // restarts cleanly.
+            rig.set_now(EXPIRY_24H + 600);
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-exp-late': Started Booted")
+                .await;
+            rig.guest_up(&vm);
+            rig.qmp("exp-late", REBOOT);
+            rig.stopped("exp-late", "Shutdown").await;
+            assert_eq!(
+                rig.starts(),
+                1,
+                "reboot after relaunch must restart locally"
+            );
+            rig.listener_pusher.listen(new_cid);
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-exp-late': Started Booted")
+                .await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(rig
+                .listener_pusher
+                .delivered()
+                .iter()
+                .any(|(c, t)| *c == new_cid && t == &fresh_bytes));
+            rig.lc.stop(&vm, false).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn stop_policy_guest_poweroff_after_24h_still_records_guest_poweroff() {
+            // PRECEDENCE (#2265): a booted `policy=stop` VM that legitimately
+            // runs `poweroff` after >24h MUST still settle as
+            // `stop_reason="guest-poweroff"` rather than being mistaken for a
+            // crashed/rebooted VM needing relaunch.
+            let rig = Rig::new();
+            rig.set_now(ISSUE_T0);
+            let vm = rig
+                .launch_with_expiry(
+                    "exp-stop-precedence",
+                    Some(OnGuestPoweroff::Stop),
+                    EXPIRY_24H,
+                )
+                .await;
+            rig.guest_up(&vm);
+
+            rig.set_now(EXPIRY_24H + 10_000);
+            rig.qmp("exp-stop-precedence", POWEROFF);
+            rig.qmp("exp-stop-precedence", HOST_SIGNAL);
+            rig.stopped("exp-stop-precedence", "Shutdown").await;
+
+            assert_eq!(rig.starts(), 0);
+            assert!(
+                rig.lc.stopped_by_guest(&vm),
+                "GuestPoweroff precedence must hold even after ticket expiry"
+            );
+            assert!(!rig.lc.is_tracked_running(&vm));
+            assert_eq!(
+                rig.lc.tenant_domain_liveness(&vm).await,
+                crate::lifecycle::DomainLiveness::Down
+            );
+        }
+
+        #[tokio::test]
+        async fn initramfs_fail_closed_poweroff_with_expired_ticket_stays_down_without_guest_poweroff_mark(
+        ) {
+            // When an initramfs fails closed (`poweroff -f` before userspace
+            // ever comes up) because its ticket expired, `power_policy::decide`
+            // classifies it as `Restart("poweroff-before-userspace")`, and the
+            // cached-ticket gate then leaves the domain shut off WITHOUT
+            // `stop_reason="guest-poweroff"` so vali relaunches it once with a
+            // fresh ticket instead of crash-looping.
+            let rig = Rig::new();
+            rig.set_now(ISSUE_T0);
+            let vm = rig
+                .launch_with_expiry("exp-initrd-poff", Some(OnGuestPoweroff::Stop), EXPIRY_24H)
+                .await;
+            // Note: NO `rig.guest_up(&vm)` — guest died in initramfs.
+            rig.set_now(EXPIRY_24H + 5);
+            rig.qmp("exp-initrd-poff", POWEROFF);
+            rig.stopped("exp-initrd-poff", "Shutdown").await;
+
+            assert_eq!(rig.starts(), 0);
+            assert!(!rig.lc.stopped_by_guest(&vm));
+            assert_eq!(
+                rig.lc.tenant_domain_liveness(&vm).await,
+                crate::lifecycle::DomainLiveness::Down
+            );
+        }
+
+        #[tokio::test]
+        async fn empty_cached_ticket_does_not_virsh_start_or_repush_and_preserves_stop_precedence()
+        {
+            let rig = Rig::new();
+            rig.set_now(ISSUE_T0);
+
+            // Seed an orphan-adopted running domain (empty `cose_ticket`).
+            let dom = DomainId::new("hippius-tenant-orphan-reset").unwrap();
+            rig.driver.seed_domain_xml(
+                dom,
+                DomainState::Running,
+                "<domain type='kvm'><name>hippius-tenant-orphan-reset</name>\
+                     <uuid>11111111-2222-4333-8444-555555555555</uuid>\
+                     <memory unit='KiB'>2097152</memory><vcpu>2</vcpu><devices>\
+                     <disk type='file' device='disk'><source file='/var/lib/hippius-miner/o.img'/>\
+                     <target dev='vda' bus='virtio'/></disk>\
+                     <vsock model='virtio'><cid auto='no' address='21'/></vsock>\
+                     </devices></domain>",
+            );
+            assert_eq!(rig.lc.readopt_running().await.unwrap(), 1);
+            let vm = VmId::new("orphan-reset").unwrap();
+            assert!(rig.lc.ticket_for_vm(&vm).is_none());
+
+            // Started on an empty-ticket VM skips spawning a re-push loop.
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-orphan-reset': Started Booted")
+                .await;
+            assert!(!rig.lc.ticket_repush_active(&vm));
+
+            // Guest reboot (`guest-reset`): must NOT `virsh start`, stays Down,
+            // and is NOT marked `guest-poweroff`.
+            rig.qmp("orphan-reset", REBOOT);
+            rig.stopped("orphan-reset", "Shutdown").await;
+            assert_eq!(rig.starts(), 0);
+            assert!(!rig.lc.stopped_by_guest(&vm));
+            assert_eq!(
+                rig.lc.tenant_domain_liveness(&vm).await,
+                crate::lifecycle::DomainLiveness::Down
+            );
+
+            // Second orphan-adopted VM with `on_guest_poweroff="stop"` on disk:
+            // a legitimate guest poweroff STILL settles `guest-poweroff`.
+            let vm_stop = VmId::new("orphan-stop").unwrap();
+            power_policy::apply_launch(rig._root.path(), &vm_stop, Some(OnGuestPoweroff::Stop))
+                .unwrap();
+            rig.driver.seed_domain_xml(
+                DomainId::new("hippius-tenant-orphan-stop").unwrap(),
+                DomainState::Running,
+                "<domain type='kvm'><name>hippius-tenant-orphan-stop</name>\
+                     <uuid>22222222-2222-4333-8444-555555555555</uuid>\
+                     <memory unit='KiB'>2097152</memory><vcpu>2</vcpu><devices>\
+                     <disk type='file' device='disk'><source file='/var/lib/hippius-miner/o2.img'/>\
+                     <target dev='vda' bus='virtio'/></disk>\
+                     <vsock model='virtio'><cid auto='no' address='22'/></vsock>\
+                     </devices></domain>",
+            );
+            assert_eq!(rig.lc.readopt_running().await.unwrap(), 1);
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-orphan-stop': Started Booted")
+                .await;
+            rig.guest_up(&vm_stop);
+            rig.qmp("orphan-stop", POWEROFF);
+            rig.stopped("orphan-stop", "Shutdown").await;
+            assert_eq!(rig.starts(), 0);
+            assert!(rig.lc.stopped_by_guest(&vm_stop));
         }
     }
 }

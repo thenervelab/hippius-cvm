@@ -45,6 +45,7 @@ use hippius_types::host_attestor_challenge::{
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use super::peer::CidAllocator;
 use crate::edge_client::{EdgeClient, EnvelopeKind};
 
 /// vali's JSON challenge response body (relayed verbatim through the Edge).
@@ -82,6 +83,29 @@ pub async fn handle_host_challenge_conn<S>(mut stream: S, edge: &EdgeClient) -> 
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    handle_host_challenge_conn_for_cid(&mut stream, 0, None, edge).await
+}
+
+/// [`handle_host_challenge_conn`] with positive Infra-CID authorization (`MED-2`):
+/// only a registered `DomainProfile::Infra` CID may connect; sandbox, tenant,
+/// and unknown/unrecovered CIDs are refused fail-closed before reading frames.
+pub async fn handle_host_challenge_conn_for_cid<S>(
+    mut stream: S,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+    edge: &EdgeClient,
+) -> HostChallengeOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(alloc) = allocator {
+        if alloc.is_sandbox_cid(src_cid) {
+            return HostChallengeOutcome::Refused("sandbox-cid");
+        }
+        if !alloc.is_infra_cid(src_cid) {
+            return HostChallengeOutcome::Refused("non-infra-cid");
+        }
+    }
     // (1) Read the guest's framed `HostChallengeRequest` (opaque bytes —
     //     the Edge wire gate does the typed decode). Relayed verbatim.
     let request = match read_framed(&mut stream, MAX_CHALLENGE_FRAME_BYTES).await {
@@ -186,6 +210,7 @@ where
 /// transient-accept backoff) but WITHOUT a CID gate — see the module doc.
 #[cfg(target_os = "linux")]
 pub async fn run_host_challenge_listener(
+    allocator: std::sync::Arc<CidAllocator>,
     edge: std::sync::Arc<EdgeClient>,
     cancel: tokio_util::sync::CancellationToken,
 ) {
@@ -225,11 +250,21 @@ pub async fn run_host_challenge_listener(
                         continue;
                     }
                 };
+                let src_cid = addr.cid();
+                if allocator.is_sandbox_cid(src_cid) {
+                    log_challenge(src_cid, &HostChallengeOutcome::Refused("sandbox-cid"));
+                    drop(stream);
+                    continue;
+                }
+                if !allocator.is_infra_cid(src_cid) {
+                    log_challenge(src_cid, &HostChallengeOutcome::Refused("non-infra-cid"));
+                    drop(stream);
+                    continue;
+                }
                 let permit = match Arc::clone(&permits).try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => { drop(stream); continue; }
                 };
-                let src_cid = addr.cid();
                 let edge = Arc::clone(&edge);
                 conns.spawn(async move {
                     let _permit = permit;
@@ -339,5 +374,22 @@ mod tests {
         drop(client);
         let outcome = handle_host_challenge_conn(server, edge().as_ref()).await;
         assert_eq!(outcome, HostChallengeOutcome::Refused("read-body"));
+    }
+
+    #[tokio::test]
+    async fn sandbox_and_unknown_cids_are_refused_before_reading_frame() {
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-chal-1").unwrap();
+        let cid = alloc.allocate_for(&vm, true).unwrap();
+        let (_client, server) = tokio::io::duplex(64);
+        let outcome =
+            handle_host_challenge_conn_for_cid(server, cid, Some(&alloc), edge().as_ref()).await;
+        assert_eq!(outcome, HostChallengeOutcome::Refused("sandbox-cid"));
+
+        // Unknown / unrecovered CID after a startup failure is also refused fail-closed.
+        let (_client2, server2) = tokio::io::duplex(64);
+        let outcome2 =
+            handle_host_challenge_conn_for_cid(server2, 999, Some(&alloc), edge().as_ref()).await;
+        assert_eq!(outcome2, HostChallengeOutcome::Refused("non-infra-cid"));
     }
 }

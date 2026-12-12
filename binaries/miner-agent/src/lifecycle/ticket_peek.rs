@@ -34,8 +34,110 @@
 use ciborium::value::Value;
 use coset::{CborSerializable, CoseSign1};
 use hippius_types::flavor::Flavor;
+use hippius_types::ticket_vsock::MAX_TICKET_BYTES;
 
 use crate::error::{MinerAgentError, Result};
+
+/// Maximum CBOR nesting depth accepted when peeking an `OrderTicket`
+/// payload. A genuine §6 `OrderTicket` nests at most 3 levels deep
+/// (`Map` → `allowed_measurements` `Array` / `VaultRef` `Map` → scalar).
+const TICKET_CBOR_RECURSION_LIMIT: usize = 16;
+
+/// Why a cached `COSE_Sign1` `OrderTicket` cannot authorise a local
+/// domain restart or vsock ticket re-push (#2265).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachedTicketError {
+    /// `cose_ticket` is empty (e.g. an orphan-adopted domain, or a legacy
+    /// snapshot without `cose_ticket_hex`).
+    TicketMissing,
+    /// Outer `COSE_Sign1` frame or inner CBOR map could not be decoded
+    /// within bounds, or lacked a valid positive `u64` `"expiry"` field.
+    TicketMalformed(&'static str),
+    /// `expiry <= now_unix` (mirrors `kbs_core::ticket::verify_order_ticket`'s
+    /// `now_unix >= ticket.expiry` gate).
+    TicketExpired { expiry: u64, now_unix: u64 },
+}
+
+/// A tracked tenant VM's verified-usable cached `OrderTicket` snapshot
+/// (#2265).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidCachedTicket {
+    pub cid: u32,
+    pub cose_ticket: Vec<u8>,
+    pub expiry: u64,
+}
+
+/// Extract `OrderTicket.expiry` (Unix seconds, `u64`) from an unverified or
+/// cached `COSE_Sign1` envelope without verifying the L1 signature.
+///
+/// Bounded and panic-free:
+/// - rejects empty input (`TicketMissing`) and buffers exceeding
+///   [`MAX_TICKET_BYTES`] before allocating any COSE/CBOR tree;
+/// - caps CBOR recursion at [`TICKET_CBOR_RECURSION_LIMIT`] and rejects
+///   trailing bytes inside the payload;
+/// - walks the top-level CBOR map (tolerating unknown future §6 fields so
+///   rolling `OrderTicket` additions never break older miner agents, while
+///   rejecting duplicate `"expiry"` keys or non-`u64` values).
+pub fn read_ticket_expiry(cose_bytes: &[u8]) -> std::result::Result<u64, CachedTicketError> {
+    if cose_bytes.is_empty() {
+        return Err(CachedTicketError::TicketMissing);
+    }
+    if cose_bytes.len() > MAX_TICKET_BYTES {
+        return Err(CachedTicketError::TicketMalformed("oversize"));
+    }
+    let sign1 = CoseSign1::from_slice(cose_bytes)
+        .map_err(|_| CachedTicketError::TicketMalformed("cose-decode"))?;
+    let payload = sign1
+        .payload
+        .ok_or(CachedTicketError::TicketMalformed("missing-payload"))?;
+    if payload.is_empty() || payload.len() > MAX_TICKET_BYTES {
+        return Err(CachedTicketError::TicketMalformed("payload-size"));
+    }
+    let mut cursor = payload.as_slice();
+    let value: Value =
+        ciborium::de::from_reader_with_recursion_limit(&mut cursor, TICKET_CBOR_RECURSION_LIMIT)
+            .map_err(|_| CachedTicketError::TicketMalformed("cbor-decode"))?;
+    if !cursor.is_empty() {
+        return Err(CachedTicketError::TicketMalformed("cbor-trailing"));
+    }
+    let Value::Map(entries) = value else {
+        return Err(CachedTicketError::TicketMalformed("not-a-map"));
+    };
+    let mut found: Option<u64> = None;
+    for (k, v) in &entries {
+        if let Value::Text(key) = k {
+            if key == "expiry" {
+                if found.is_some() {
+                    return Err(CachedTicketError::TicketMalformed("duplicate-expiry"));
+                }
+                let Value::Integer(raw) = v else {
+                    return Err(CachedTicketError::TicketMalformed("expiry-not-integer"));
+                };
+                let secs = u64::try_from(i128::from(*raw))
+                    .map_err(|_| CachedTicketError::TicketMalformed("expiry-out-of-range"))?;
+                if secs == 0 {
+                    return Err(CachedTicketError::TicketMalformed("expiry-zero"));
+                }
+                found = Some(secs);
+            }
+        }
+    }
+    found.ok_or(CachedTicketError::TicketMalformed("missing-expiry"))
+}
+
+/// Validate that a cached `COSE_Sign1` `OrderTicket` is present, carries a
+/// well-formed `"expiry"`, and has not yet expired at `now_unix`
+/// (`expiry > now_unix`). Returns `Ok(expiry)` when usable.
+pub fn check_cached_ticket(
+    cose_bytes: &[u8],
+    now_unix: u64,
+) -> std::result::Result<u64, CachedTicketError> {
+    let expiry = read_ticket_expiry(cose_bytes)?;
+    if expiry <= now_unix {
+        return Err(CachedTicketError::TicketExpired { expiry, now_unix });
+    }
+    Ok(expiry)
+}
 
 /// Decode the COSE_Sign1 envelope, extract its CBOR payload, walk the
 /// top-level map for the `"flavor"` text key, parse the canonical
@@ -251,5 +353,126 @@ mod tests {
             err,
             MinerAgentError::LaunchInput("flavor-cpu-mismatch")
         ));
+    }
+
+    fn ticket_map_with_expiry(expiry: Value) -> Value {
+        Value::Map(vec![
+            (Value::Text("v".into()), Value::Integer(2.into())),
+            (Value::Text("flavor".into()), Value::Text("medium".into())),
+            (Value::Text("expiry".into()), expiry),
+        ])
+    }
+
+    #[test]
+    fn cached_ticket_valid_before_expiry_and_expired_at_or_after_boundary() {
+        let cose = cose_with_payload(ticket_map_with_expiry(Value::Integer(2_000.into())));
+        assert_eq!(read_ticket_expiry(&cose), Ok(2_000));
+        assert_eq!(check_cached_ticket(&cose, 1_999), Ok(2_000));
+        assert_eq!(
+            check_cached_ticket(&cose, 2_000),
+            Err(CachedTicketError::TicketExpired {
+                expiry: 2_000,
+                now_unix: 2_000,
+            })
+        );
+        assert_eq!(
+            check_cached_ticket(&cose, 2_500),
+            Err(CachedTicketError::TicketExpired {
+                expiry: 2_000,
+                now_unix: 2_500,
+            })
+        );
+    }
+
+    #[test]
+    fn cached_ticket_rejects_empty_oversize_and_malformed_shapes() {
+        assert_eq!(
+            check_cached_ticket(&[], 1_000),
+            Err(CachedTicketError::TicketMissing)
+        );
+        assert_eq!(
+            check_cached_ticket(&vec![0xa0; MAX_TICKET_BYTES + 1], 1_000),
+            Err(CachedTicketError::TicketMalformed("oversize"))
+        );
+        assert_eq!(
+            check_cached_ticket(&[0xde, 0xad, 0xbe, 0xef], 1_000),
+            Err(CachedTicketError::TicketMalformed("cose-decode"))
+        );
+        assert_eq!(
+            check_cached_ticket(&cose_with_payload(ticket_map_with_flavor("medium")), 1_000),
+            Err(CachedTicketError::TicketMalformed("missing-expiry"))
+        );
+        assert_eq!(
+            check_cached_ticket(
+                &cose_with_payload(ticket_map_with_expiry(Value::Text("2000".into()))),
+                1_000
+            ),
+            Err(CachedTicketError::TicketMalformed("expiry-not-integer"))
+        );
+        assert_eq!(
+            check_cached_ticket(
+                &cose_with_payload(ticket_map_with_expiry(Value::Integer((-1).into()))),
+                1_000
+            ),
+            Err(CachedTicketError::TicketMalformed("expiry-out-of-range"))
+        );
+        assert_eq!(
+            check_cached_ticket(
+                &cose_with_payload(ticket_map_with_expiry(Value::Integer(0.into()))),
+                1_000
+            ),
+            Err(CachedTicketError::TicketMalformed("expiry-zero"))
+        );
+        let dup = cose_with_payload(Value::Map(vec![
+            (Value::Text("expiry".into()), Value::Integer(2_000.into())),
+            (Value::Text("expiry".into()), Value::Integer(3_000.into())),
+        ]));
+        assert_eq!(
+            check_cached_ticket(&dup, 1_000),
+            Err(CachedTicketError::TicketMalformed("duplicate-expiry"))
+        );
+
+        // Trailing garbage inside the COSE payload bstr is refused.
+        let mut payload_with_tail = Vec::new();
+        ciborium::ser::into_writer(
+            &ticket_map_with_expiry(Value::Integer(2_000.into())),
+            &mut payload_with_tail,
+        )
+        .unwrap();
+        payload_with_tail.push(0x00);
+        let trailing_cose = CoseSign1Builder::new()
+            .protected(
+                HeaderBuilder::new()
+                    .algorithm(coset::iana::Algorithm::EdDSA)
+                    .build(),
+            )
+            .payload(payload_with_tail)
+            .create_signature(b"", |_| vec![0u8; 64])
+            .build()
+            .to_vec()
+            .unwrap();
+        assert_eq!(
+            check_cached_ticket(&trailing_cose, 1_000),
+            Err(CachedTicketError::TicketMalformed("cbor-trailing"))
+        );
+
+        // Deeply nested CBOR inside an 8 KiB envelope hits the recursion cap
+        // cleanly without overflowing the stack.
+        let nested_payload = vec![0x81u8; 64];
+        let nested_cose = CoseSign1Builder::new()
+            .protected(
+                HeaderBuilder::new()
+                    .algorithm(coset::iana::Algorithm::EdDSA)
+                    .build(),
+            )
+            .payload(nested_payload)
+            .create_signature(b"", |_| vec![0u8; 64])
+            .build()
+            .to_vec()
+            .unwrap();
+        assert_eq!(
+            check_cached_ticket(&nested_cose, 1_000),
+            Err(CachedTicketError::TicketMalformed("cbor-decode"))
+        );
     }
 }

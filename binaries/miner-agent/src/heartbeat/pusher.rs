@@ -112,6 +112,9 @@ pub struct ReqwestHeartbeatClient {
     client: reqwest::Client,
     /// Full `https://…/v1/edge/heartbeat` URL, resolved once at boot.
     url: String,
+    /// Fed with every accepted response body: whether vali announces the
+    /// "storage not reported" marker ([`super::storage_marker`]).
+    capability: Option<super::StorageMarkerCapability>,
 }
 
 impl ReqwestHeartbeatClient {
@@ -129,7 +132,51 @@ impl ReqwestHeartbeatClient {
     pub fn new(edge: &EdgeSection, identity: &MinerIdentity) -> Result<Self> {
         let client = build_edge_mtls_client(edge, identity)?;
         let url = format!("{}{}", edge.endpoint.trim_end_matches('/'), HEARTBEAT_ROUTE);
-        Ok(Self { client, url })
+        Ok(Self {
+            client,
+            url,
+            capability: None,
+        })
+    }
+
+    /// Record, from every accepted response, whether vali announces the
+    /// "storage not reported" marker. The Edge relays vali's 2xx body
+    /// verbatim.
+    pub fn with_capability(mut self, capability: super::StorageMarkerCapability) -> Self {
+        self.capability = Some(capability);
+        self
+    }
+}
+
+/// Read at most `limit` bytes of a response body; `None` past it or on a
+/// transport error.
+async fn bounded_body(mut resp: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => collect_chunk(&mut body, &chunk, limit)?,
+            Ok(None) => return Some(body),
+            // A stream error is not the end of the body: no body.
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Append `chunk` to `body` unless that passes `limit` (`None`: too big).
+fn collect_chunk(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Option<()> {
+    if body.len() + chunk.len() > limit {
+        return None;
+    }
+    body.extend_from_slice(chunk);
+    Some(())
+}
+
+/// What one response leaves the capability at: a body read through (2xx)
+/// decides; no body (stream error, too large) or no 2xx resets it.
+fn observe_response(capability: &super::StorageMarkerCapability, body: Option<&[u8]>) {
+    match body {
+        Some(body) => capability.observe(body),
+        None => capability.reset(),
     }
 }
 
@@ -219,9 +266,27 @@ impl HeartbeatClient for ReqwestHeartbeatClient {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => PushOutcome::Delivered,
-            Ok(_) => PushOutcome::Rejected,
-            Err(_) => PushOutcome::Transport,
+            Ok(resp) if resp.status().is_success() => {
+                if let Some(capability) = &self.capability {
+                    let body = bounded_body(resp, super::storage_marker::MAX_RESPONSE_BYTES).await;
+                    observe_response(capability, body.as_deref());
+                }
+                PushOutcome::Delivered
+            }
+            // Any other answer, or none: the capability is not confirmed
+            // any more (`run_pusher` resets it on these outcomes too).
+            Ok(_) => {
+                if let Some(capability) = &self.capability {
+                    capability.reset();
+                }
+                PushOutcome::Rejected
+            }
+            Err(_) => {
+                if let Some(capability) = &self.capability {
+                    capability.reset();
+                }
+                PushOutcome::Transport
+            }
         }
     }
 }
@@ -240,6 +305,31 @@ pub async fn run_pusher(
     queue: Arc<HeartbeatQueue>,
     client: Arc<dyn HeartbeatClient>,
     cancel: CancellationToken,
+) {
+    run_pusher_gated(queue, client, cancel, None).await;
+}
+
+/// Whether `hb` must not go out: it carries vali's "storage not reported"
+/// marker and the capability is not (or no longer) confirmed. Checked at
+/// SEND time, so a marker built while vali announced it, then queued or
+/// retried across a rollback, is discarded instead of sent.
+fn discard_marker(
+    gate: Option<&super::StorageMarkerCapability>,
+    hb: &SignedMinerHeartbeat,
+) -> bool {
+    gate.is_some_and(|g| !g.announced() && super::storage_marker::carries_marker(hb))
+}
+
+/// [`run_pusher`] with the marker gate ([`super::storage_marker`]): every
+/// heartbeat is checked against `gate` right before each send (first try,
+/// retries, the shutdown drain), and any answer but a delivery resets it.
+/// A discarded heartbeat is a one-interval gap: the builder's next one is
+/// `v6` while the capability is down.
+pub async fn run_pusher_gated(
+    queue: Arc<HeartbeatQueue>,
+    client: Arc<dyn HeartbeatClient>,
+    cancel: CancellationToken,
+    gate: Option<super::StorageMarkerCapability>,
 ) {
     let mut backoff = INITIAL_BACKOFF;
     // The heartbeat currently being retried, if a previous attempt
@@ -288,6 +378,12 @@ pub async fn run_pusher(
             }
         };
 
+        if discard_marker(gate.as_ref(), &hb) {
+            log_push(&hb, "marker-discarded");
+            backoff = INITIAL_BACKOFF;
+            continue;
+        }
+
         // The live-loop push races cancel so a shutdown landing
         // mid-push (a request can take up to `REQUEST_TIMEOUT`) does
         // not delay the loop break — otherwise `main`'s drain grace
@@ -322,7 +418,11 @@ pub async fn run_pusher(
             outcome => {
                 // Failed — hold the heartbeat, back off, retry. The
                 // backoff sleep races cancel: a shutdown does not wait
-                // it out.
+                // it out. No answer means the capability is not
+                // confirmed any more: the retry of a marker is discarded.
+                if let Some(g) = &gate {
+                    g.reset();
+                }
                 log_push(&hb, push_failure_class(outcome));
                 in_flight = Some(hb);
                 tokio::select! {
@@ -341,7 +441,7 @@ pub async fn run_pusher(
     // task always returns within that grace.
     let _ = tokio::time::timeout(
         DRAIN_BUDGET,
-        drain_once(&queue, client.as_ref(), in_flight.take()),
+        drain_once(&queue, client.as_ref(), in_flight.take(), gate.as_ref()),
     )
     .await;
 }
@@ -354,6 +454,7 @@ async fn drain_once(
     queue: &HeartbeatQueue,
     client: &dyn HeartbeatClient,
     in_flight: Option<SignedMinerHeartbeat>,
+    gate: Option<&super::StorageMarkerCapability>,
 ) {
     let mut pending = in_flight;
     loop {
@@ -378,9 +479,18 @@ async fn drain_once(
                 }
             }
         };
+        if discard_marker(gate, &hb) {
+            log_push(&hb, "drain-marker-discarded");
+            continue;
+        }
         match client.push(&hb).await {
             PushOutcome::Delivered => log_push(&hb, "drain-delivered"),
-            outcome => log_push(&hb, drain_failure_class(outcome)),
+            outcome => {
+                if let Some(g) = gate {
+                    g.reset();
+                }
+                log_push(&hb, drain_failure_class(outcome));
+            }
         }
     }
 }
@@ -480,8 +590,8 @@ mod tests {
     /// A heartbeat whose canonical-CBOR body carries `timestamp_unix=ts`
     /// and `sequence=seq` — lets tests construct fresh / stale
     /// heartbeats deterministically.
-    fn hb_ts(seq: u8, ts: i64) -> SignedMinerHeartbeat {
-        let h = MinerHeartbeat {
+    fn base_hb(seq: u8, ts: i64) -> MinerHeartbeat {
+        MinerHeartbeat {
             schema_version: SCHEMA_VERSION,
             miner_id: "miner-test".into(),
             timestamp_unix: ts,
@@ -501,9 +611,14 @@ mod tests {
             host_health: hippius_types::heartbeat::HostHealthDeclaration::default(),
             agent_version: String::new(),
             storage: Default::default(),
-        };
+            host_software: Default::default(),
+            guest_firmwares: Vec::new(),
+        }
+    }
+
+    fn hb_ts(seq: u8, ts: i64) -> SignedMinerHeartbeat {
         SignedMinerHeartbeat {
-            body: h.canonical().expect("canonical encode"),
+            body: base_hb(seq, ts).canonical().expect("canonical encode"),
             sig: vec![0u8; 64],
         }
     }
@@ -747,5 +862,199 @@ mod tests {
         // But an undecodable body is still dropped — the clock has no
         // bearing on poison-body classification.
         assert!(is_stale(&poison, None));
+    }
+
+    // ── the "storage not reported" marker across a vali rollback ─────────
+
+    use crate::heartbeat::storage_marker::{carries_marker, not_reported};
+    use crate::heartbeat::StorageMarkerCapability;
+
+    const ANNOUNCED: &[u8] = br#"{"capabilities":["heartbeat-storage-not-reported"]}"#;
+
+    /// A fresh v7 heartbeat whose storage part is the marker.
+    fn hb_marker(seq: u8) -> SignedMinerHeartbeat {
+        let h = base_hb(seq, wall_now()).with_storage(
+            hippius_types::heartbeat::CapacityDeclaration {
+                cvm_cpu_budget: 8,
+                cvm_memory_mb_budget: 8192,
+                asid_capacity: 10,
+                asid_used: 1,
+            },
+            hippius_types::heartbeat::DiskDeclaration::default(),
+            hippius_types::heartbeat::HostHealthDeclaration::default(),
+            "v1.2.3".into(),
+            not_reported(),
+        );
+        SignedMinerHeartbeat {
+            body: h.canonical().expect("canonical encode"),
+            sig: vec![0u8; 64],
+        }
+    }
+
+    /// A vali behind the Edge: scripted outcomes; each delivery tells the
+    /// capability what the real client would read from the body
+    /// (`announce`). It does NOT reset the capability on a failure:
+    /// `run_pusher_gated` must do that itself.
+    struct ValiMock {
+        capability: StorageMarkerCapability,
+        script: Mutex<Vec<(PushOutcome, bool)>>,
+        sent_markers: Mutex<usize>,
+        delivered_markers: Mutex<usize>,
+    }
+
+    impl ValiMock {
+        fn new(capability: StorageMarkerCapability, script: Vec<(PushOutcome, bool)>) -> Self {
+            Self {
+                capability,
+                script: Mutex::new(script),
+                sent_markers: Mutex::new(0),
+                delivered_markers: Mutex::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl HeartbeatClient for ValiMock {
+        async fn push(&self, signed: &SignedMinerHeartbeat) -> PushOutcome {
+            let marker = carries_marker(signed);
+            let (outcome, announce) = {
+                let mut s = self.script.lock().expect("lock");
+                if s.len() > 1 {
+                    s.remove(0)
+                } else {
+                    s[0]
+                }
+            };
+            if marker {
+                *self.sent_markers.lock().expect("lock") += 1;
+            }
+            if outcome == PushOutcome::Delivered {
+                if marker {
+                    *self.delivered_markers.lock().expect("lock") += 1;
+                }
+                self.capability.observe(if announce {
+                    ANNOUNCED
+                } else {
+                    br#"{"created":true}"#
+                });
+            }
+            outcome
+        }
+    }
+
+    /// Five marker heartbeats queued while vali announced the marker, then
+    /// a rolled-back vali answers with `script`. Returns (sent, delivered)
+    /// marker counts.
+    async fn rollback_with(script: Vec<(PushOutcome, bool)>, wait: Duration) -> (usize, usize) {
+        let queue = Arc::new(HeartbeatQueue::new(8));
+        for seq in 1..=5 {
+            queue.push(hb_marker(seq)).await;
+        }
+        let capability = StorageMarkerCapability::new();
+        capability.observe(ANNOUNCED);
+        let client = Arc::new(ValiMock::new(capability.clone(), script));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_pusher_gated(
+            queue.clone(),
+            client.clone(),
+            cancel.clone(),
+            Some(capability.clone()),
+        ));
+        tokio::time::sleep(wait).await;
+        cancel.cancel();
+        task.await.expect("pusher task joins");
+        assert!(queue.is_empty().await);
+        assert!(!capability.announced());
+        let sent = *client.sent_markers.lock().expect("lock");
+        let delivered = *client.delivered_markers.lock().expect("lock");
+        (sent, delivered)
+    }
+
+    #[test]
+    fn the_test_heartbeat_carries_the_marker() {
+        assert!(carries_marker(&hb_marker(1)));
+        assert!(!carries_marker(&hb(1)));
+    }
+
+    #[tokio::test]
+    async fn a_rollback_answering_2xx_without_the_capability_gets_one_marker() {
+        let (sent, delivered) = rollback_with(
+            vec![(PushOutcome::Delivered, false)],
+            Duration::from_millis(300),
+        )
+        .await;
+        assert_eq!((sent, delivered), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_rollback_answering_5xx_gets_no_marker_retried() {
+        let (sent, delivered) = rollback_with(
+            vec![
+                (PushOutcome::Rejected, false),
+                (PushOutcome::Delivered, false),
+            ],
+            Duration::from_millis(1_600),
+        )
+        .await;
+        // The first try reached the Edge (vali may have applied it before
+        // failing: the floor is the barrier); 0 retries, and the queued
+        // ones were discarded.
+        assert_eq!((sent, delivered), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_transport_error_resets_the_capability_too() {
+        let (sent, delivered) = rollback_with(
+            vec![
+                (PushOutcome::Transport, false),
+                (PushOutcome::Delivered, false),
+            ],
+            Duration::from_millis(1_600),
+        )
+        .await;
+        assert_eq!((sent, delivered), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_vali_that_keeps_announcing_gets_every_marker() {
+        let queue = Arc::new(HeartbeatQueue::new(8));
+        for seq in 1..=5 {
+            queue.push(hb_marker(seq)).await;
+        }
+        let capability = StorageMarkerCapability::new();
+        capability.observe(ANNOUNCED);
+        let client = Arc::new(ValiMock::new(
+            capability.clone(),
+            vec![(PushOutcome::Delivered, true)],
+        ));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_pusher_gated(
+            queue.clone(),
+            client.clone(),
+            cancel.clone(),
+            Some(capability.clone()),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+        task.await.expect("pusher task joins");
+        assert_eq!(*client.delivered_markers.lock().expect("lock"), 5);
+        assert!(capability.announced());
+    }
+
+    #[test]
+    fn a_body_stream_error_or_an_oversized_body_resets_the_capability() {
+        let capability = StorageMarkerCapability::new();
+        capability.observe(ANNOUNCED);
+        observe_response(&capability, None);
+        assert!(!capability.announced());
+        capability.observe(ANNOUNCED);
+        observe_response(&capability, Some(br#"{"created":true}"#));
+        assert!(!capability.announced());
+        observe_response(&capability, Some(ANNOUNCED));
+        assert!(capability.announced());
+        // The size bound.
+        let mut body = Vec::new();
+        assert!(collect_chunk(&mut body, &[b'x'; 10], 16).is_some());
+        assert!(collect_chunk(&mut body, &[b'x'; 10], 16).is_none());
     }
 }
