@@ -1174,6 +1174,7 @@ fn the_dest_disk_xml_names_the_file_and_refuses_markup() {
     let xml = dest_disk_xml(Path::new("/p/overlay/vm.img")).unwrap();
     assert!(xml.contains("<source file='/p/overlay/vm.img'/>"));
     assert!(xml.contains("type='raw' cache='none'"));
+    assert!(xml.contains("<backingStore/>"));
     assert!(dest_disk_xml(Path::new("/p/o'v")).is_err());
 }
 

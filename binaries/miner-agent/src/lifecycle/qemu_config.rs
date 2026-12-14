@@ -142,9 +142,9 @@ pub struct QemuConfig {
     /// ([`super::golden::overlay_disk_path`]) and the guest formats
     /// fresh at first boot. The flag is derived from the SNP-MEASURED
     /// cmdline (`super::golden::is_golden_cmdline`), so it is
-    /// tamper-evident. It changes ONLY how [`Self::validate`] checks the
-    /// vda path (internally-derived vs order-supplied), never the XML —
-    /// the blank overlay renders `raw` via the same `probe_image_format`.
+    /// tamper-evident. It changes how [`Self::validate`] checks the vda
+    /// path (internally-derived vs order-supplied) and pins the `vda`
+    /// driver format to `raw` without probing guest-writable bytes.
     pub golden: bool,
     /// AF_VSOCK context id for the guest ↔ miner-agent relay (MA-4).
     /// Assigned by [`crate::vsock::peer::CidAllocator`] at launch and
@@ -265,6 +265,7 @@ impl QemuConfig {
                     "<disk type='block' device='disk'>\n      \
                      <driver name='qemu' type='raw' cache='none' io='native' discard='ignore'/>\n      \
                      <source dev='{src}'/>\n      \
+                     <backingStore/>\n      \
                      <target dev='{dev}' bus='virtio'/>\n      \
                      <serial>hippius-{slot}</serial>\n    \
                      </disk>\n    ",
@@ -325,15 +326,18 @@ impl QemuConfig {
         let rootfs_data = xml_escape(&self.rootfs_data_path.to_string_lossy());
         let rootfs_hash = xml_escape(&self.rootfs_hash_path.to_string_lossy());
         let state_disk = xml_escape(&self.state_disk_path.to_string_lossy());
-        // Detect the on-disk image format for the per-VM data disk
-        // (the only one of the three that may legitimately be qcow2 —
-        // the §F UKI rootfs.img/.verity pair is always raw). Without
-        // this the BYO base-OS bake's qcow2 was being treated as raw,
-        // so the guest's `/dev/vda` exposed qcow2 magic bytes at
-        // offset 0 and `cryptsetup luksOpen` could never find the
-        // LUKS header. The detection probes the first 4 bytes of the
-        // file directly rather than trusting a filename suffix.
-        let disk_format = probe_image_format(&self.luks_disk_path);
+        // Determine the driver format for `vda`. In GOLDEN mode `vda` is
+        // ALWAYS a raw guest-writable overlay disk; never probe its bytes,
+        // because a guest writing qcow2 magic (`QFI\xfb`) + a `backing_file`
+        // header at offset 0 of its raw volume could otherwise escalate to
+        // `type='qcow2'` on a stop/start relaunch or migration. Every `<disk>`
+        // below also emits `<backingStore/>` so libvirt and QEMU never follow
+        // a backing chain on any attached disk.
+        let disk_format = if self.golden {
+            "raw"
+        } else {
+            probe_image_format(&self.luks_disk_path)
+        };
         // #365 — render the tenant data disk as `vde` only when present.
         // It is always a raw image (the guest's fresh `luksFormat`
         // writes a LUKS2 header at offset 0, never qcow2 magic), so the
@@ -359,6 +363,7 @@ impl QemuConfig {
                 "<disk type='file' device='disk'>\n      \
                  <driver name='qemu' type='raw' cache='writeback'/>\n      \
                  <source file='{src}'/>\n      \
+                 <backingStore/>\n      \
                  <target dev='vde' bus='virtio'/>\n    \
                  </disk>\n    ",
                 src = xml_escape(&path.to_string_lossy()),
@@ -398,23 +403,27 @@ impl QemuConfig {
              <disk type='file' device='disk'>\n      \
              <driver name='qemu' type='{disk_format}' cache='none'/>\n      \
              <source file='{disk}'/>\n      \
+             <backingStore/>\n      \
              <target dev='vda' bus='virtio'/>\n    \
              </disk>\n    \
              <disk type='file' device='disk'>\n      \
              <driver name='qemu' type='raw' cache='none'/>\n      \
              <source file='{rootfs_data}'/>\n      \
+             <backingStore/>\n      \
              <target dev='vdb' bus='virtio'/>\n      \
              <readonly/>\n    \
              </disk>\n    \
              <disk type='file' device='disk'>\n      \
              <driver name='qemu' type='raw' cache='none'/>\n      \
              <source file='{rootfs_hash}'/>\n      \
+             <backingStore/>\n      \
              <target dev='vdc' bus='virtio'/>\n      \
              <readonly/>\n    \
              </disk>\n    \
              <disk type='file' device='disk'>\n      \
              <driver name='qemu' type='raw' cache='none'/>\n      \
              <source file='{state_disk}'/>\n      \
+             <backingStore/>\n      \
              <target dev='vdd' bus='virtio'/>\n    \
              </disk>\n    \
              {data_disk_xml}\
@@ -1026,6 +1035,48 @@ mod tests {
         // The RO shared base is still vdb/vdc.
         assert!(xml.contains("<target dev='vdb' bus='virtio'/>"));
         assert!(xml.contains("<target dev='vdc' bus='virtio'/>"));
+    }
+
+    #[test]
+    fn golden_vda_with_qcow2_magic_never_escalates_out_of_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join("overlay.img");
+        let mut fake_qcow2 = b"QFI\xfb\x00\x00\x00\x03".to_vec();
+        fake_qcow2.resize(4096, 0);
+        std::fs::write(&overlay, &fake_qcow2).unwrap();
+
+        let mut cfg = golden_fixture();
+        cfg.luks_disk_path = overlay;
+        assert!(cfg.validate().is_ok());
+        let xml = cfg.to_libvirt_xml();
+        assert!(
+            !xml.contains("type='qcow2'"),
+            "golden overlay must never probe guest-writable bytes as qcow2: {xml}"
+        );
+        assert!(xml.contains("<driver name='qemu' type='raw' cache='none'/>"));
+    }
+
+    #[test]
+    fn every_rendered_disk_terminates_its_backing_chain() {
+        use crate::lifecycle::adopt::sections;
+        use crate::storage::assignment::AttachDisk;
+
+        let mut cfg = fixture();
+        cfg.extra_disks = vec![AttachDisk {
+            slot: "x0".into(),
+            disk_id: "wwn-0x5000c500a1b2c3d4".into(),
+        }];
+        let xml = cfg.to_libvirt_xml();
+        let disks = sections(&xml, "disk");
+        // vda, vdb, vdc, vdd, vde, vdf = 6 disks.
+        assert_eq!(disks.len(), 6, "{xml}");
+        for disk in &disks {
+            assert!(
+                disk.contains("<backingStore/>"),
+                "every <disk> must carry <backingStore/>: {disk}"
+            );
+        }
+        assert_eq!(xml.matches("<backingStore/>").count(), disks.len());
     }
 
     #[test]

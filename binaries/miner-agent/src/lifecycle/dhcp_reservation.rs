@@ -63,6 +63,11 @@ pub const MAC_PREFIX: &str = "02:68:76";
 /// The first three bytes of every reserved MAC on `hippius-sandbox`.
 pub const SANDBOX_MAC_PREFIX: &str = "02:68:77";
 
+/// First assignable IPv4 address in the `hippius-sandbox` DHCP pool.
+pub const SANDBOX_POOL_FIRST: Ipv4Addr = Ipv4Addr::new(192, 168, 123, 2);
+/// Last assignable IPv4 address in the `hippius-sandbox` DHCP pool.
+pub const SANDBOX_POOL_LAST: Ipv4Addr = Ipv4Addr::new(192, 168, 123, 254);
+
 /// Libvirt network XML definition for `hippius-sandbox` (`virbr-sbx`,
 /// `192.168.123.1/24`), created + activated automatically before the first
 /// sandbox domain starts.
@@ -472,38 +477,35 @@ fn remove_scoped(scope: LeaseScope, state_root: &Path, vm_id: &VmId) -> Result<(
 }
 
 /// Verify that `virsh net-dumpxml hippius-sandbox` matches the exact
-/// dedicated bridge (`virbr-sbx`), NAT forward mode, `192.168.123.1/24`
-/// gateway, and `192.168.123.2..=192.168.123.254` DHCP bounds (`HIGH-2`
-/// anti-bypass: never trust an existing network definition by name alone).
+/// dedicated bridge (`virbr-sbx`), NAT forward mode, and a single
+/// `192.168.123.1/24` IPv4 block containing a single `<dhcp>` with the
+/// exact `192.168.123.2..=192.168.123.254` `<range>` (anti-bypass: never
+/// trust an existing network definition by name alone, and reject narrowed
+/// ranges or multiple `<bridge>`, `<forward>`, `<ip>`, `<dhcp>`, or
+/// `<range>` blocks).
 pub fn verify_sandbox_network_xml(xml: &str) -> Result<()> {
-    let bridge_ok = all_tag_attrs(xml, "bridge")
-        .into_iter()
-        .any(|a| attr(a, "name").as_deref() == Some("virbr-sbx"));
-    let forward_ok = all_tag_attrs(xml, "forward")
-        .into_iter()
-        .any(|a| attr(a, "mode").as_deref() == Some("nat"));
-    let ip_ok = all_tag_attrs(xml, "ip").into_iter().any(|a| {
-        attr(a, "address").as_deref() == Some("192.168.123.1")
-            && (attr(a, "netmask").as_deref() == Some("255.255.255.0")
-                || attr(a, "prefix").as_deref() == Some("24"))
-    });
+    let mismatch = || MinerAgentError::NetReservation("sandbox-net-topology-mismatch");
+    let bridges = all_tag_attrs(xml, "bridge");
+    let bridge_ok = bridges.len() == 1 && attr(bridges[0], "name").as_deref() == Some("virbr-sbx");
+    let forwards = all_tag_attrs(xml, "forward");
+    let forward_ok = forwards.len() == 1 && attr(forwards[0], "mode").as_deref() == Some("nat");
+    let ip_attrs = all_tag_attrs(xml, "ip");
+    let ip_bodies = ip_elements(xml);
+    let ip_ok = ip_attrs.len() == 1
+        && ip_bodies.len() == 1
+        && attr(ip_attrs[0], "address").as_deref() == Some("192.168.123.1")
+        && (attr(ip_attrs[0], "netmask").as_deref() == Some("255.255.255.0")
+            || attr(ip_attrs[0], "prefix").as_deref() == Some("24"))
+        && attr(ip_attrs[0], "family").is_none_or(|f| f == "ipv4")
+        && sections(ip_bodies[0], "dhcp").len() == 1;
     if !bridge_ok || !forward_ok || !ip_ok {
-        return Err(MinerAgentError::NetReservation(
-            "sandbox-net-topology-mismatch",
-        ));
+        return Err(mismatch());
     }
-    let parsed = parse_network(xml)?;
-    let min_ip = u32::from(Ipv4Addr::new(192, 168, 123, 2));
-    let max_ip = u32::from(Ipv4Addr::new(192, 168, 123, 254));
-    if parsed.ranges.is_empty()
-        || parsed
-            .ranges
-            .iter()
-            .any(|(s, e)| u32::from(*s) < min_ip || u32::from(*e) > max_ip)
+    let parsed = parse_network(xml).map_err(|_| mismatch())?;
+    if parsed.parent_index != 0
+        || parsed.ranges.as_slice() != [(SANDBOX_POOL_FIRST, SANDBOX_POOL_LAST)]
     {
-        return Err(MinerAgentError::NetReservation(
-            "sandbox-net-topology-mismatch",
-        ));
+        return Err(mismatch());
     }
     Ok(())
 }
@@ -568,6 +570,32 @@ pub async fn ensure_sandbox(
     ensure_scoped(SANDBOX_SCOPE, driver, state_root, vm_id).await
 }
 
+/// Filter `net-dhcp-leases` entries according to `scope`: on `default`,
+/// legacy VMs launched without a `NetSpec` may legitimately hold dynamic
+/// `52:54:00:*` leases; on `hippius-sandbox`, EVERY legitimate VM has an
+/// authoritative persisted reservation in `net-lease-sandbox/`, so dynamic
+/// leases whose MAC lacks [`SANDBOX_MAC_PREFIX`] or does not match a known
+/// persisted reservation are BOOTP `chaddr`-spoofed entries and are ignored
+/// so a guest cannot exhaust `ensure_sandbox` IP allocation.
+fn filter_scope_leases(
+    scope: LeaseScope,
+    leases: Vec<Binding>,
+    known_sandbox_macs: Option<&HashSet<String>>,
+) -> Vec<Binding> {
+    if scope.network != SANDBOX_NETWORK {
+        return leases;
+    }
+    leases
+        .into_iter()
+        .filter(|b| {
+            b.mac.as_deref().is_some_and(|m| {
+                m.starts_with(SANDBOX_MAC_PREFIX)
+                    && known_sandbox_macs.is_some_and(|known| known.contains(m))
+            })
+        })
+        .collect()
+}
+
 async fn ensure_scoped(
     scope: LeaseScope,
     driver: &dyn LibvirtDriver,
@@ -581,15 +609,31 @@ async fn ensure_scoped(
             .position(|(vm, _)| vm == vm_id)
             .map(|i| others.remove(i).1);
         let others: Vec<DhcpReservation> = others.into_iter().map(|(_, r)| r).collect();
+        let mut known_sandbox_macs: Option<HashSet<String>> = (scope.network == SANDBOX_NETWORK)
+            .then(|| {
+                others
+                    .iter()
+                    .map(|r| r.mac.clone())
+                    .chain(current.iter().map(|r| r.mac.clone()))
+                    .collect()
+            });
         let net = network_scoped(scope, driver).await?;
+        let leases = filter_scope_leases(
+            scope,
+            leases_scoped(scope, driver).await?,
+            known_sandbox_macs.as_ref(),
+        );
         let plan = plan_with_prefix(
             scope.mac_prefix,
             vm_id,
             current.as_ref(),
             &others,
             &net,
-            &leases_scoped(scope, driver).await?,
+            &leases,
         )?;
+        if let Some(known) = known_sandbox_macs.as_mut() {
+            known.insert(plan.reservation.mac.clone());
+        }
         if current.as_ref() != Some(&plan.reservation) {
             write_scoped(scope, state_root, vm_id, &plan.reservation)?;
         }
@@ -598,8 +642,12 @@ async fn ensure_scoped(
         }
         update_scoped(scope, driver, &net, plan.apply, &plan.reservation).await?;
         let r = plan.reservation;
-        let raced = leases_scoped(scope, driver)
-            .await?
+        let post_leases = filter_scope_leases(
+            scope,
+            leases_scoped(scope, driver).await?,
+            known_sandbox_macs.as_ref(),
+        );
+        let raced = post_leases
             .iter()
             .any(|b| b.ip == r.ip && b.mac.as_deref() != Some(r.mac.as_str()));
         if !raced {
@@ -737,8 +785,14 @@ async fn reconcile_scoped(
         }
     }
     let records = list_scoped(scope, state_root)?;
+    let known_sandbox_macs: Option<HashSet<String>> = (scope.network == SANDBOX_NETWORK)
+        .then(|| records.iter().map(|(_, r)| r.mac.clone()).collect());
     let net = network_scoped(scope, driver).await?;
-    let leases = leases_scoped(scope, driver).await?;
+    let leases = filter_scope_leases(
+        scope,
+        leases_scoped(scope, driver).await?,
+        known_sandbox_macs.as_ref(),
+    );
     for (_, r) in &records {
         if leases
             .iter()
@@ -1257,13 +1311,49 @@ mod tests {
     }
 
     #[test]
-    fn verify_sandbox_network_xml_rejects_wrong_bridge_or_subnet() {
+    fn verify_sandbox_network_xml_rejects_wrong_bridge_or_subnet_or_duplicate_blocks() {
         assert!(verify_sandbox_network_xml(SANDBOX_NETWORK_XML).is_ok());
         for bad in [
             SANDBOX_NETWORK_XML.replace("virbr-sbx", "virbr0"),
             SANDBOX_NETWORK_XML.replace("mode='nat'", "mode='route'"),
             SANDBOX_NETWORK_XML.replace("192.168.123.1", "192.168.122.1"),
             SANDBOX_NETWORK_XML.replace("192.168.123.254", "192.168.124.10"),
+            // Multiple <bridge> elements.
+            SANDBOX_NETWORK_XML.replace(
+                "<bridge name='virbr-sbx' stp='on' delay='0'/>",
+                "<bridge name='virbr-sbx'/><bridge name='virbr0'/>",
+            ),
+            // Multiple <forward> elements.
+            SANDBOX_NETWORK_XML.replace(
+                "<forward mode='nat'/>",
+                "<forward mode='nat'/><forward mode='open'/>",
+            ),
+            // Decoy <ip> carrying the real <dhcp> plus a second empty <ip address='192.168.123.1'/>.
+            "<network><name>hippius-sandbox</name><forward mode='nat'/>\
+             <bridge name='virbr-sbx'/>\
+             <ip address='192.168.122.1' netmask='255.255.255.0'>\
+               <dhcp><range start='192.168.123.2' end='192.168.123.254'/></dhcp>\
+             </ip>\
+             <ip address='192.168.123.1' netmask='255.255.255.0'/></network>"
+                .to_string(),
+            // Multiple <dhcp> blocks inside <ip>.
+            SANDBOX_NETWORK_XML.replace(
+                "</dhcp>",
+                "</dhcp><dhcp><range start='192.168.123.2' end='192.168.123.10'/></dhcp>",
+            ),
+            // Narrowed single <range> inside the canonical .2..=.254 subnet.
+            SANDBOX_NETWORK_XML.replace(
+                "<range start='192.168.123.2' end='192.168.123.254'/>",
+                "<range start='192.168.123.10' end='192.168.123.20'/>",
+            ),
+            SANDBOX_NETWORK_XML.replace("192.168.123.2'", "192.168.123.3'"),
+            SANDBOX_NETWORK_XML.replace("192.168.123.254'", "192.168.123.253'"),
+            // Multiple <range> elements splitting the canonical .2..=.254 pool.
+            SANDBOX_NETWORK_XML.replace(
+                "<range start='192.168.123.2' end='192.168.123.254'/>",
+                "<range start='192.168.123.2' end='192.168.123.100'/>\
+                 <range start='192.168.123.101' end='192.168.123.254'/>",
+            ),
         ] {
             assert_eq!(
                 verify_sandbox_network_xml(&bad).unwrap_err().to_string(),
@@ -1271,5 +1361,53 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ensure_sandbox_ignores_spoofed_chaddr_dynamic_leases() {
+        let driver = MockLibvirtDriver::new();
+        let dir = tempfile::tempdir().unwrap();
+        driver
+            .ensure_network_active(SANDBOX_NETWORK, SANDBOX_NETWORK_XML)
+            .await
+            .unwrap();
+
+        // Spoofed BOOTP `chaddr` leases covering EVERY address in the canonical
+        // `192.168.123.2..=192.168.123.254` pool: alternating foreign prefix
+        // (`de:ad:be:...`) and spoofed `02:68:77:...` MACs with no persisted
+        // sandbox reservation record.
+        for octet in 2..=254u8 {
+            let mac = if octet % 2 == 0 {
+                format!("de:ad:be:ef:00:{octet:02x}")
+            } else {
+                format!("02:68:77:ff:fe:{octet:02x}")
+            };
+            driver.seed_sandbox_dhcp_lease(&mac, Ipv4Addr::new(192, 168, 123, octet));
+        }
+
+        let mut allocated_ips = HashSet::new();
+        for idx in 1..=253usize {
+            let r = ensure_sandbox(&driver, dir.path(), &vm(&format!("sbx-{idx}")))
+                .await
+                .expect("spoofed dynamic leases must not exhaust sandbox IP allocation");
+            assert!(r.mac.starts_with(SANDBOX_MAC_PREFIX));
+            assert!(allocated_ips.insert(r.ip), "duplicate IP {}", r.ip);
+        }
+        assert_eq!(allocated_ips.len(), 253);
+
+        // Now all 253 canonical addresses are legitimately reserved on disk:
+        // the 254th sandbox fails `ip-range-exhausted`.
+        let err = ensure_sandbox(&driver, dir.path(), &vm("sbx-254"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "net/ip-range-exhausted");
+
+        // An out-of-band narrowed DHCP range on live `hippius-sandbox` is also
+        // rejected fail-closed (`sandbox-net-topology-mismatch`).
+        driver.set_sandbox_dhcp_range(ip("192.168.123.10"), ip("192.168.123.20"));
+        let narrow_err = ensure_sandbox(&driver, dir.path(), &vm("sbx-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(narrow_err.to_string(), "net/sandbox-net-topology-mismatch");
     }
 }

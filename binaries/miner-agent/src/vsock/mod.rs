@@ -57,6 +57,7 @@ use crate::edge_client::EdgeClient;
 pub use frame::{read_frame, write_frame, FrameError, GuestFrame, MAX_VSOCK_FRAME};
 pub use kbs_proxy::{
     CustodyRelayGate, KbsBackend, KbsProxyOutcome, ProxyBackends, ReqwestKbsBackend,
+    StoppedAckRateLimiter,
 };
 pub use peer::{CidAllocator, CidOwner, GuestPeer, MAX_GUEST_CID, MIN_GUEST_CID};
 pub use relay::{relay_guest_frames, RelayOutcome, RelayReport};

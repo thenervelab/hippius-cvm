@@ -1074,6 +1074,24 @@ impl MockLibvirtDriver {
         }
     }
 
+    /// Seed an active DHCP lease on `hippius-sandbox` (once activated).
+    pub fn seed_sandbox_dhcp_lease(&self, mac: &str, ip: std::net::Ipv4Addr) {
+        if let Ok(mut slot) = self.sandbox_net.lock() {
+            if let Some(n) = slot.as_mut() {
+                n.leases.push((mac.to_string(), ip));
+            }
+        }
+    }
+
+    /// Set the dynamic DHCP range on `hippius-sandbox` (once activated).
+    pub fn set_sandbox_dhcp_range(&self, start: std::net::Ipv4Addr, end: std::net::Ipv4Addr) {
+        if let Ok(mut slot) = self.sandbox_net.lock() {
+            if let Some(n) = slot.as_mut() {
+                n.range = (start, end);
+            }
+        }
+    }
+
     /// The next `net-update` lands, then answers an error.
     pub fn fail_after_next_net_update(&self) {
         if let Ok(mut n) = self.net.lock() {

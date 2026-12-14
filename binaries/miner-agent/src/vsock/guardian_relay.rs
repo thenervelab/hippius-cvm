@@ -62,7 +62,7 @@ use hippius_types::guardian::{
     decode_canonical, encode_canonical, is_guardian_allowed_path, relay_answer, GuardianDenial,
     GuardianDenyReason, GuardianEndpoint, GuardianHost, SignedGuardianDenial,
     GUARDIAN_ALLOWED_PATHS, GUARDIAN_MAX_REQUEST_BYTES, GUARDIAN_MAX_RESPONSE_BYTES,
-    GUARDIAN_RECIPE_PATH, GUARDIAN_VSOCK_PORT,
+    GUARDIAN_RECIPE_PATH, GUARDIAN_STAMP_CONFIRM_PATH, GUARDIAN_VSOCK_PORT,
 };
 use hippius_types::kbs_vsock::KbsProxyResponse;
 use hippius_types::vm_progress::{GuardianWaitReason, VmProgressMilestone};
@@ -106,9 +106,26 @@ const MAX_REQUEST_FRAME: usize = GUARDIAN_MAX_REQUEST_BYTES + 1024;
 pub trait GuardianRouteSource: Send + Sync {
     fn route_for_cid(&self, cid: u32) -> Result<RouteBinding, &'static str>;
 
-    /// `true` when `cid` belongs to a confidential sandbox VM (`N5`).
-    fn is_sandbox_cid(&self, _cid: u32) -> bool {
+    /// `true` when `cid` belongs to a confidential sandbox VM whose
+    /// boot-time release window is sealed (`N5`).
+    fn is_sandbox_kbs_sealed(&self, _cid: u32) -> bool {
         false
+    }
+
+    /// Record that a sandbox VM completed `/v1/guardian/stamp/confirm`
+    /// (`M2`) on `domain`, permanently sealing its `:19266`/`:19271`
+    /// boot-release window and marking `guest_up` ONLY if `cid` still belongs
+    /// to the live `(vm_id, domain)` incarnation (even if the `45s` lazy
+    /// fallback deadline flipped while the confirm was in flight). Returns
+    /// `Some(matched)` when handled authoritatively by [`CvmLifecycle`], or
+    /// `None` for mock route sources in unit tests.
+    fn note_sandbox_guardian_confirm_ok(
+        &self,
+        _cid: u32,
+        _vm_id: &VmId,
+        _domain: &str,
+    ) -> Option<bool> {
+        None
     }
 }
 
@@ -117,8 +134,18 @@ impl GuardianRouteSource for CvmLifecycle {
         self.guardian_route_for_cid(cid)
     }
 
-    fn is_sandbox_cid(&self, cid: u32) -> bool {
-        self.cid_allocator().is_sandbox_cid(cid)
+    fn is_sandbox_kbs_sealed(&self, cid: u32) -> bool {
+        self.cid_allocator()
+            .is_sandbox_kbs_sealed(cid, Instant::now())
+    }
+
+    fn note_sandbox_guardian_confirm_ok(
+        &self,
+        cid: u32,
+        vm_id: &VmId,
+        domain: &str,
+    ) -> Option<bool> {
+        Some(self.seal_sandbox_after_guardian_confirm(cid, vm_id, domain))
     }
 }
 
@@ -381,9 +408,14 @@ pub struct GuardianRelay {
     /// The shared, fail-open boot-progress sink. `None` ⇒ no reporting.
     pub progress: Option<Arc<dyn VmProgressSink>>,
     /// Direct CID allocator handle so port `0x4B47` (`GUARDIAN_VSOCK_PORT`)
-    /// rejects any sandbox CID (`Verified` or `Unverified`) at accept/admit
-    /// before reading a single byte, independent of `routes` (`N5`).
+    /// drops any sealed sandbox CID at accept/admit before reading a single
+    /// byte and seals `M2` sandboxes immediately on `/v1/guardian/stamp/confirm`
+    /// `2xx` (`N5`).
     pub allocator: Option<Arc<CidAllocator>>,
+    /// Optional guest-run tracker: when an `M2` sandbox CID completes
+    /// `/v1/guardian/stamp/confirm` (`2xx`), records `note_guest_up` so guest
+    /// poweroff settles as `stop` rather than `poweroff-before-userspace`.
+    pub guest_runs: Option<Arc<crate::lifecycle::power_policy::GuestRuns>>,
     pub limiter: ProgressLimiter,
     pub forwards: CustodyRelayGate,
     inflight: InflightMap,
@@ -400,35 +432,89 @@ impl GuardianRelay {
             dialer,
             progress,
             allocator: None,
+            guest_runs: None,
             limiter: ProgressLimiter::new(),
             forwards: CustodyRelayGate::with_rate(FORWARD_BURST, FORWARD_REFILL_EVERY),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Attach the shared [`CidAllocator`] for direct `!is_sandbox_cid`
-    /// enforcement at `0x4B47` accept/admission (`N5`).
+    /// Attach the shared [`CidAllocator`] for per-CID sandbox seal checks and
+    /// `M2` confirm sealing at `0x4B47` (`N5`).
     pub fn with_cid_allocator(mut self, allocator: Arc<CidAllocator>) -> Self {
         self.allocator = Some(allocator);
         self
     }
 
-    fn is_sandbox_cid(&self, src_cid: u32) -> bool {
-        self.allocator
-            .as_ref()
-            .is_some_and(|a| a.is_sandbox_cid(src_cid))
-            || self.routes.is_sandbox_cid(src_cid)
+    /// Attach the shared [`crate::lifecycle::power_policy::GuestRuns`] tracker
+    /// so an `M2` sandbox's `2xx` `/v1/guardian/stamp/confirm` records
+    /// `note_guest_up`.
+    pub fn with_guest_runs(
+        mut self,
+        guest_runs: Arc<crate::lifecycle::power_policy::GuestRuns>,
+    ) -> Self {
+        self.guest_runs = Some(guest_runs);
+        self
     }
 
-    /// Accept-time gate, BEFORE a single byte is read: the CID must NOT be
-    /// a sandbox CID (`!is_sandbox_cid`), must resolve to a current
-    /// customer-keys VM ([`GuardianRouteSource`]), and that VM must have a
+    fn is_sandbox_sealed(&self, src_cid: u32) -> bool {
+        let now = Instant::now();
+        self.allocator
+            .as_ref()
+            .is_some_and(|a| a.is_sandbox_kbs_sealed(src_cid, now))
+            || self.routes.is_sandbox_kbs_sealed(src_cid)
+    }
+
+    fn note_sandbox_confirm_ok(&self, src_cid: u32, vm_id: &VmId, domain: &str) {
+        // Production (`CvmLifecycle`): atomically verifies `(src_cid, vm_id,
+        // domain_uuid)` under `self.handles` + `CidAllocator` without calling
+        // `route_for_cid` (so an in-flight confirm admitted at `t=40s` that
+        // finishes `2xx` at `t=50s` after the `45s` lazy deadline still seals
+        // and records `note_guest_up`, while a torn-down/reallocated CID does
+        // nothing).
+        if self
+            .routes
+            .note_sandbox_guardian_confirm_ok(src_cid, vm_id, domain)
+            .is_some()
+        {
+            return;
+        }
+        // Fallback for non-`CvmLifecycle` mock route sources in unit tests.
+        let still_same_incarnation = self
+            .routes
+            .route_for_cid(src_cid)
+            .is_ok_and(|b| &b.vm_id == vm_id && b.domain == domain);
+        if !still_same_incarnation {
+            return;
+        }
+        if let Some(alloc) = self.allocator.as_ref() {
+            if alloc.seal_sandbox_kbs_for_vm(src_cid, vm_id) {
+                if let Some(runs) = self.guest_runs.as_ref() {
+                    runs.note_guest_up(vm_id);
+                }
+            }
+        }
+    }
+
+    /// Accept-time gate, BEFORE a single byte is read: a sandbox CID whose
+    /// boot-time release window is sealed (`is_sandbox_kbs_sealed`) is dropped
+    /// immediately (`"sandbox-cid-sealed"`), the CID must resolve to a current
+    /// customer-keys VM ([`GuardianRouteSource`] — `M0` sandboxes have no
+    /// `GuardianRoute` and fail `"no-guardian"`), and that VM must have a
     /// free in-flight slot. Anything else is dropped unread, so a CID with
     /// no route — or a VM already holding [`MAX_INFLIGHT_PER_VM`]
     /// connections — cannot park sockets on the relay (slowloris).
     pub fn admit(&self, src_cid: u32) -> Result<Admission, &'static str> {
-        if self.is_sandbox_cid(src_cid) {
-            return Err("sandbox-cid");
+        if self.is_sandbox_sealed(src_cid) {
+            return Err("sandbox-cid-sealed");
+        }
+        if let Some(alloc) = self.allocator.as_ref() {
+            match alloc.owner_of(src_cid) {
+                Ok(crate::vsock::CidOwner::Verified(_)) => {}
+                Ok(crate::vsock::CidOwner::Unverified(_)) => return Err("cid-unverified"),
+                Ok(crate::vsock::CidOwner::Unknown) => return Err("unknown-cid"),
+                Err(_) => return Err("cid-lookup"),
+            }
         }
         let binding = self.routes.route_for_cid(src_cid)?;
         let key = binding.vm_id.as_str().to_string();
@@ -561,11 +647,11 @@ where
     // incarnation that was admitted: a CID whose owner changed while the
     // guest was sending is refused, never routed to the new owner's
     // guardian with the old guest's bytes.
-    if relay.is_sandbox_cid(src_cid) {
+    if relay.is_sandbox_sealed(src_cid) {
         return answer(
             &mut stream,
             relay_answer::NO_GUARDIAN,
-            "sandbox-cid",
+            "sandbox-cid-sealed",
             representation,
         )
         .await;
@@ -586,7 +672,11 @@ where
         )
         .await;
     }
-    let RouteBinding { vm_id, route, .. } = now;
+    let RouteBinding {
+        vm_id,
+        domain,
+        route,
+    } = now;
     if is_recipe {
         return match encode_canonical(&route.recipe) {
             Ok(cbor) => match write_response(&mut stream, 200, cbor, representation).await {
@@ -633,6 +723,9 @@ where
             return answer(&mut stream, ans, "dial", representation).await;
         }
     };
+    if req.path == GUARDIAN_STAMP_CONFIRM_PATH && (200..300).contains(&status) {
+        relay.note_sandbox_confirm_ok(src_cid, &vm_id, &domain);
+    }
     if let Some(reason) = denial_reason(&body) {
         relay.report_waiting(&vm_id, GuardianWaitReason::Refused(reason));
     } else if !(200..300).contains(&status) {
@@ -772,15 +865,11 @@ pub async fn run_guardian_relay_listener(
                     }
                 };
                 let src_cid = addr.cid();
-                if relay.is_sandbox_cid(src_cid) {
-                    log_outcome(src_cid, &GuardianRelayOutcome::Dropped("sandbox-cid"));
+                if relay.is_sandbox_sealed(src_cid) {
+                    log_outcome(src_cid, &GuardianRelayOutcome::Dropped("sandbox-cid-sealed"));
                     drop(stream);
                     continue;
                 }
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
                 let admission = match relay.admit(src_cid) {
                     Ok(a) => a,
                     Err(why) => {
@@ -788,6 +877,10 @@ pub async fn run_guardian_relay_listener(
                         drop(stream);
                         continue;
                     }
+                };
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
                 };
                 let relay = Arc::clone(&relay);
                 conns.spawn(async move {

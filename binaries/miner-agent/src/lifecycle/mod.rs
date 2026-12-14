@@ -180,7 +180,7 @@ pub struct CvmLifecycle {
     driver: Arc<dyn LibvirtDriver>,
     digest: Arc<dyn LaunchDigestComputer>,
     host: HostResources,
-    handles: Mutex<HashMap<VmId, CvmHandle>>,
+    handles: Arc<Mutex<HashMap<VmId, CvmHandle>>>,
     /// AF_VSOCK context-id allocator (MA-4). Owned by the lifecycle so
     /// `new` keeps its signature: `launch` allocates a CID, `stop` /
     /// `destroy` release it. Shared with the vsock relay listener via
@@ -291,6 +291,11 @@ pub struct CvmLifecycle {
     /// The net-policy launch latch ([`crate::netpolicy::apply`]). `None`
     /// ⇒ no gate (tests, and agents without the net-policy route).
     net_policy_gate: Option<Arc<crate::netpolicy::NetPolicyEnforcer>>,
+    /// Number of `DomainProfile::Sandbox` launches currently in flight (set
+    /// BEFORE the initial `check_sandbox_net_policy_gate()` and held until
+    /// `launch()` returns) so a concurrent `net-policy` order cannot
+    /// downgrade enforcement before the handle enters `self.handles`.
+    inflight_sandbox_launches: Arc<std::sync::atomic::AtomicUsize>,
     /// What this process saw of each VM's current run — the evidence the
     /// guest-poweroff policy decides on ([`power_policy::GuestRuns`]).
     guest_runs: Arc<power_policy::GuestRuns>,
@@ -300,6 +305,23 @@ pub struct CvmLifecycle {
     /// Dedicated physical disks: claims, re-attach checks, holds and the
     /// §24 release ([`crate::storage::assignment`]).
     dedicated: Arc<crate::storage::assignment::DedicatedDisks>,
+}
+
+/// RAII drop guard counting an in-flight `DomainProfile::Sandbox` launch in
+/// [`CvmLifecycle::inflight_sandbox_launches`].
+struct InflightSandboxLaunchGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl InflightSandboxLaunchGuard {
+    fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InflightSandboxLaunchGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// How long a preflight's ASID reservation holds without a launch.
@@ -481,7 +503,7 @@ impl CvmLifecycle {
             driver,
             digest,
             host,
-            handles: Mutex::new(HashMap::new()),
+            handles: Arc::new(Mutex::new(HashMap::new())),
             cids: Arc::new(CidAllocator::new()),
             poll_interval,
             poll_attempts,
@@ -508,6 +530,7 @@ impl CvmLifecycle {
             capacity_reservations: Mutex::new(HashMap::new()),
             capacity_reservation_ttl: PREFLIGHT_RESERVATION_TTL,
             net_policy_gate: None,
+            inflight_sandbox_launches: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             guest_runs: Arc::new(power_policy::GuestRuns::new()),
             dhcp_lock: tokio::sync::Mutex::new(()),
             dedicated: Arc::new(crate::storage::assignment::DedicatedDisks::default()),
@@ -1333,12 +1356,26 @@ impl CvmLifecycle {
     }
 
     /// Refuse tenant launches and migrate-in while `enforcer`'s
-    /// edge-mode policy is persisted but not loaded. The infra domain is
-    /// not gated.
+    /// edge-mode policy is persisted but not loaded, and prevent
+    /// `net-policy` orders from downgrading enforcement while confidential
+    /// sandboxes are active on this host. The infra domain is not gated.
     pub fn with_net_policy_gate(
         mut self,
         enforcer: Arc<crate::netpolicy::NetPolicyEnforcer>,
     ) -> Self {
+        let handles = Arc::clone(&self.handles);
+        let inflight = Arc::clone(&self.inflight_sandbox_launches);
+        enforcer.set_active_sandbox_check(move || {
+            if inflight.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                return true;
+            }
+            match handles.lock() {
+                Ok(map) => map
+                    .values()
+                    .any(|h| h.is_sandbox() && !matches!(h.phase, CvmPhase::Stopped)),
+                Err(_) => true,
+            }
+        });
         self.net_policy_gate = Some(enforcer);
         self
     }
@@ -1377,26 +1414,74 @@ impl CvmLifecycle {
 
     /// The per-run evidence the guest-poweroff policy decides on — fed by
     /// the reboot-watcher (QMP `SHUTDOWN`, libvirt `Started`) and the
-    /// vsock relay (guest userspace up).
+    /// vsock relay / KBS proxy (guest userspace up).
     pub fn guest_runs(&self) -> Arc<power_policy::GuestRuns> {
         Arc::clone(&self.guest_runs)
     }
 
-    /// `vm_id`'s guest-poweroff policy (`restart` when it has none).
+    /// Whether any `DomainProfile::Sandbox` VM is currently active or
+    /// launching in flight on this host (fail-closed `true` on a poisoned
+    /// lock).
+    pub fn has_active_sandboxes(&self) -> bool {
+        if self
+            .inflight_sandbox_launches
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+        {
+            return true;
+        }
+        match self.lock_handles() {
+            Ok(handles) => handles
+                .values()
+                .any(|h| h.is_sandbox() && !matches!(h.phase, CvmPhase::Stopped)),
+            Err(_) => true,
+        }
+    }
+
+    /// Whether `vm_id` is currently tracked as a `DomainProfile::Sandbox` VM.
+    pub fn is_sandbox_vm(&self, vm_id: &VmId) -> bool {
+        self.lock_handles()
+            .ok()
+            .and_then(|handles| handles.get(vm_id).map(CvmHandle::is_sandbox))
+            .unwrap_or(false)
+    }
+
+    /// Record `note_guest_up` for the VM that owns verified `src_cid`.
+    pub fn note_guest_up_by_cid(&self, src_cid: u32) {
+        if let Ok(Some(vm_id)) = self.cids.vm_id_for_cid(src_cid) {
+            self.guest_runs.note_guest_up(&vm_id);
+        }
+    }
+
+    /// `vm_id`'s guest-poweroff policy (`stop` unconditionally for
+    /// single-use sandboxes; `restart` when a tenant VM has no record).
     pub fn power_policy(&self, vm_id: &VmId) -> Result<crate::orders::OnGuestPoweroff> {
+        if self.is_sandbox_vm(vm_id) {
+            return Ok(crate::orders::OnGuestPoweroff::Stop);
+        }
         power_policy::policy(&self.state_disk_root, vm_id)
     }
 
     /// Change `vm_id`'s guest-poweroff policy in place (a `power-policy`
     /// order). Only for a VM this host has: one the agent tracks, or
     /// whose domain libvirt still defines. `VmNotFound` otherwise — the
-    /// next launch carries the policy anyway.
+    /// next launch carries the policy anyway. Single-use sandboxes cannot
+    /// be switched to `restart`.
     pub async fn set_power_policy(
         &self,
         vm_id: &VmId,
         policy: crate::orders::OnGuestPoweroff,
     ) -> Result<()> {
-        let tracked = self.lock_handles()?.contains_key(vm_id);
+        let (tracked, is_sandbox) = {
+            let handles = self.lock_handles()?;
+            match handles.get(vm_id) {
+                Some(h) => (true, h.is_sandbox()),
+                None => (false, false),
+            }
+        };
+        if is_sandbox && policy == crate::orders::OnGuestPoweroff::Restart {
+            return Err(MinerAgentError::LaunchInput("sandbox-power-policy"));
+        }
         if !tracked {
             match self.tenant_domain_defined(vm_id).await {
                 Some(true) => {}
@@ -1424,14 +1509,14 @@ impl CvmLifecycle {
     /// back `Running` and the error returned: the caller restarts it,
     /// since a VM vali cannot see as stopped would be relaunched anyway.
     pub async fn settle_guest_poweroff(&self, vm_id: &VmId, now_unix: u64) -> Result<()> {
-        let domain_id = {
+        let (domain_id, is_sandbox) = {
             let mut handles = self.lock_handles()?;
             let handle = handles.get_mut(vm_id).ok_or(MinerAgentError::VmNotFound)?;
             if handle.phase != CvmPhase::Running {
                 return Err(MinerAgentError::CvmBusy);
             }
             handle.phase = CvmPhase::Stopping;
-            handle.domain_id.clone()
+            (handle.domain_id.clone(), handle.is_sandbox())
         };
         let back_to_running = |err: MinerAgentError| {
             if let Ok(mut handles) = self.lock_handles() {
@@ -1446,8 +1531,12 @@ impl CvmLifecycle {
         if self.domain_liveness(&domain_id).await != DomainLiveness::Down {
             return Err(back_to_running(MinerAgentError::CvmBusy));
         }
-        power_policy::record_guest_poweroff(&self.state_disk_root, vm_id, now_unix)
-            .map_err(back_to_running)?;
+        let recorded = if is_sandbox {
+            power_policy::record_sandbox_poweroff(&self.state_disk_root, vm_id, now_unix)
+        } else {
+            power_policy::record_guest_poweroff(&self.state_disk_root, vm_id, now_unix)
+        };
+        recorded.map_err(back_to_running)?;
         self.cancel_ticket_push(vm_id);
         if self.driver.undefine_domain(&domain_id).await.is_err() {
             eprintln!(
@@ -1492,10 +1581,17 @@ impl CvmLifecycle {
     }
 
     async fn launch_inner(&self, order: LaunchOrder) -> Result<VmId> {
+        // Acquire the in-flight sandbox launch guard BEFORE checking the
+        // sandbox net-policy latch and hold it until `launch_inner` returns so
+        // no concurrent `net-policy` downgrade can slip in before the handle
+        // is inserted into `self.handles`.
+        let is_sandbox_order = order.net.is_some_and(|n| n.sandbox_bridge);
+        let _sandbox_inflight = is_sandbox_order
+            .then(|| InflightSandboxLaunchGuard::enter(&self.inflight_sandbox_launches));
         // Before anything is reserved: covers order launches, relaunches
         // and the §25 destination's boot. Sandboxes require a currently
         // loaded v2 drop ruleset even in local mode.
-        if order.net.is_some_and(|n| n.sandbox_bridge) {
+        if is_sandbox_order {
             self.check_sandbox_net_policy_gate()?;
         } else {
             self.check_net_policy_gate()?;
@@ -1853,6 +1949,18 @@ impl CvmLifecycle {
             self.consume_preflight_reservation(&vm_id, &mut log);
         }
 
+        // Re-verify the sandbox net-policy latch AFTER inserting the
+        // `DomainProfile::Sandbox` handle into `self.handles` (and before
+        // persisting records or starting QEMU) so even a racing policy swap
+        // cannot allow a sandbox to boot under `Count` or v1.
+        if config.net.is_some_and(|n| n.sandbox_bridge) {
+            if let Err(err) = self.check_sandbox_net_policy_gate() {
+                self.unreserve_handle(&vm_id);
+                self.release_cid(&vm_id);
+                return Err(err);
+            }
+        }
+
         // The pool record, durable BEFORE any disk is created: from here
         // every caller (relaunch, backup, restore, §25, destroy) finds the
         // disks where this launch puts them. (Not for the mock-libvirt
@@ -1869,9 +1977,15 @@ impl CvmLifecycle {
         // The guest-poweroff policy this order carries, persisted before
         // the domain can start (a guest that powers off at once is read
         // against it). Refused rather than launched without it: a `stop`
-        // VM must never silently become a `restart` one.
+        // VM must never silently become a `restart` one. Single-use
+        // sandboxes always pin `stop`.
+        let effective_poweroff = if config.net.is_some_and(|n| n.sandbox_bridge) {
+            Some(crate::orders::OnGuestPoweroff::Stop)
+        } else {
+            on_guest_poweroff
+        };
         if let Err(err) =
-            power_policy::apply_launch(&self.state_disk_root, &vm_id, on_guest_poweroff)
+            power_policy::apply_launch(&self.state_disk_root, &vm_id, effective_poweroff)
         {
             self.unreserve_handle(&vm_id);
             self.release_cid(&vm_id);
@@ -2010,6 +2124,18 @@ impl CvmLifecycle {
             }
         }
 
+        // Record the computed launch digest on the handle and persist the
+        // re-adoption snapshot BEFORE `create_domain_with_cid_retry` starts
+        // QEMU so a SIGKILL during `await_running` never leaves a running
+        // sandbox domain without its `DomainProfile::Sandbox` snapshot.
+        {
+            let mut handles = self.lock_handles()?;
+            if let Some(handle) = handles.get_mut(&vm_id) {
+                handle.launch_digest = digest;
+            }
+        }
+        self.persist_adopt_best_effort(&vm_id);
+
         // From here a failure HAS entered the virsh stage, so the
         // rollback force-destroys the domain — which is this CVM's own.
         // Once the domain was created a guest may have seen the dedicated
@@ -2030,24 +2156,7 @@ impl CvmLifecycle {
                     }
                 };
                 if promoted {
-                    // Snapshot the now-live handle so an agent restart
-                    // (with `skip_shutdown_teardown`) can re-adopt this
-                    // running CVM — capacity, CID, relay + reboot-watcher.
-                    // Best-effort: a persist failure only degrades future
-                    // re-adoption, it must never fail an otherwise-good
-                    // launch (the VM IS running). See `lifecycle::adopt`.
-                    let snapshot = self
-                        .lock_handles()
-                        .ok()
-                        .and_then(|h| h.get(&vm_id).cloned());
-                    if let Some(handle) = snapshot {
-                        if let Err(err) = adopt::persist(&self.state_disk_root, &handle) {
-                            eprintln!(
-                                "hippius-miner-agent: adopt-persist failed vm={vm_id} \
-                                 (re-adoption after restart degraded): {err}"
-                            );
-                        }
-                    }
+                    self.persist_adopt_best_effort(&vm_id);
                     Ok(vm_id)
                 } else {
                     // The reservation vanished mid-launch — the
@@ -2059,10 +2168,27 @@ impl CvmLifecycle {
                 }
             }
             Err(err) => {
-                // A failed launch is not a live CVM — drop the handle
-                // so the `VmId` is free for a clean retry.
+                // If `create_domain_with_cid_retry` failed before any domain
+                // started, drop the pre-persisted snapshot immediately;
+                // `teardown_failed_launch` also removes it on handle teardown.
+                if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                    adopt::forget(&self.state_disk_root, vm_id.as_str());
+                }
                 self.teardown_failed_launch(&vm_id, &domain_id).await;
                 Err(err)
+            }
+        }
+    }
+
+    /// Best-effort snapshot of `vm_id`'s tracked handle to `<state_root>/adopt/`.
+    fn persist_adopt_best_effort(&self, vm_id: &VmId) {
+        let snapshot = self.lock_handles().ok().and_then(|h| h.get(vm_id).cloned());
+        if let Some(handle) = snapshot {
+            if let Err(err) = adopt::persist(&self.state_disk_root, &handle) {
+                eprintln!(
+                    "hippius-miner-agent: adopt-persist failed vm={vm_id} \
+                     (re-adoption after restart degraded): {err}"
+                );
             }
         }
     }
@@ -2291,43 +2417,14 @@ impl CvmLifecycle {
         started: &std::sync::atomic::AtomicBool,
     ) -> Result<()> {
         self.set_phase(&config.vm_id, CvmPhase::Launching)?;
-        let mut attempt = 0u32;
-        loop {
-            let xml = config.to_libvirt_xml();
-            self.driver.define_domain(&xml).await?;
-            match self.driver.create_domain(domain_id).await {
-                Ok(()) => {
-                    started.store(true, std::sync::atomic::Ordering::SeqCst);
-                    // The kernel just bound `config.cid` to THIS guest — the
-                    // strongest proof there is. Clears an unverified mark the
-                    // idempotent `allocate` may have handed back from a
-                    // reclaimed re-adoption of the same vm_id.
-                    let _ = self.cids.mark_verified(&config.vm_id, config.cid);
-                    break;
-                }
-                Err(MinerAgentError::VsockCid("cid-in-use"))
-                    if attempt < MAX_CID_COLLISION_RETRIES =>
-                {
-                    attempt += 1;
-                    let bad = config.cid;
-                    let fresh = self.cids.burn_and_realloc(&config.vm_id, bad)?;
-                    config.cid = fresh;
-                    if let Ok(mut handles) = self.lock_handles() {
-                        if let Some(handle) = handles.get_mut(&config.vm_id) {
-                            handle.cid = fresh;
-                        }
-                    }
-                    // Drop the stale definition (pinned the bad CID) so the
-                    // next iteration redefines with the fresh-CID XML.
-                    let _ = self.driver.undefine_domain(domain_id).await;
-                    eprintln!(
-                        "hippius-miner-agent: cvm {} guest-cid {} already in \
-                         use (orphan qemu) — retrying with cid {} (attempt {})",
-                        config.vm_id, bad, fresh, attempt
-                    );
-                }
-                Err(err) => return Err(err),
+        if let Err(err) = self
+            .create_domain_with_cid_retry(config, domain_id, started)
+            .await
+        {
+            if !started.load(std::sync::atomic::Ordering::SeqCst) {
+                adopt::forget(&self.state_disk_root, config.vm_id.as_str());
             }
+            return Err(err);
         }
         // Display-only, fail-open, NON-blocking boot-progress side-channel
         // (§K): `create_domain` just succeeded, so qemu is up and the
@@ -2353,6 +2450,55 @@ impl CvmLifecycle {
         }
         self.await_running(domain_id).await?;
         Ok(())
+    }
+
+    async fn create_domain_with_cid_retry(
+        &self,
+        config: &mut QemuConfig,
+        domain_id: &DomainId,
+        started: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        let mut attempt = 0u32;
+        loop {
+            let xml = config.to_libvirt_xml();
+            self.driver.define_domain(&xml).await?;
+            match self.driver.create_domain(domain_id).await {
+                Ok(()) => {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    // The kernel just bound `config.cid` to THIS guest — the
+                    // strongest proof there is. Clears an unverified mark the
+                    // idempotent `allocate` may have handed back from a
+                    // reclaimed re-adoption of the same vm_id.
+                    let _ = self.cids.mark_verified(&config.vm_id, config.cid);
+                    return Ok(());
+                }
+                Err(MinerAgentError::VsockCid("cid-in-use"))
+                    if attempt < MAX_CID_COLLISION_RETRIES =>
+                {
+                    attempt += 1;
+                    let bad = config.cid;
+                    let fresh = self.cids.burn_and_realloc(&config.vm_id, bad)?;
+                    config.cid = fresh;
+                    if let Ok(mut handles) = self.lock_handles() {
+                        if let Some(handle) = handles.get_mut(&config.vm_id) {
+                            handle.cid = fresh;
+                        }
+                    }
+                    // Refresh the pre-persisted snapshot with the re-allocated CID
+                    // before the next `create_domain` attempt.
+                    self.persist_adopt_best_effort(&config.vm_id);
+                    // Drop the stale definition (pinned the bad CID) so the
+                    // next iteration redefines with the fresh-CID XML.
+                    let _ = self.driver.undefine_domain(domain_id).await;
+                    eprintln!(
+                        "hippius-miner-agent: cvm {} guest-cid {} already in \
+                         use (orphan qemu) — retrying with cid {} (attempt {})",
+                        config.vm_id, bad, fresh, attempt
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Stop a tracked CVM. `graceful` asks for an ACPI shutdown and
@@ -3113,10 +3259,13 @@ impl CvmLifecycle {
         // The file is miner-local state and can be stale or edited;
         // the domain XML is the ground truth for the numbers.
         let recorded_disk = handle.luks_disk_path.clone();
+        let recorded_profile = handle.profile;
         let cid_verified = self.reconcile_handle_with_libvirt(&mut handle).await;
-        // The live disk path wins (above); persist it, so the snapshot
-        // and the pool record describe where the disks really are.
-        if handle.luks_disk_path != recorded_disk {
+        // Persist XML-derived corrections (the live disk path, or a
+        // Tenant -> Sandbox profile upgrade) so a later restart where
+        // `dumpxml` transiently fails still restores `DomainProfile::Sandbox`
+        // and the live disk path from disk.
+        if handle.luks_disk_path != recorded_disk || handle.profile != recorded_profile {
             if let Err(err) = adopt::persist(&self.state_disk_root, &handle) {
                 eprintln!(
                     "hippius-miner-agent: re-adopt: vm={vm_id_str} corrected snapshot not \
@@ -3283,10 +3432,7 @@ impl CvmLifecycle {
         let vm = handle.vm_id.as_str().to_string();
         let facts = match self.driver.domain_xml(&handle.domain_id).await {
             Ok(xml) => {
-                if !handle.is_infra()
-                    && (xml.contains("<source network='hippius-sandbox'")
-                        || xml.contains("<target dev='hvs"))
-                {
+                if !handle.is_infra() && xml_is_sandbox_domain(&xml) {
                     handle.profile = DomainProfile::Sandbox;
                 }
                 match adopt::parse_domain_facts(&xml) {
@@ -3313,8 +3459,11 @@ impl CvmLifecycle {
             }
         };
         // A customer-keys VM whose snapshot carries no (valid) route: rebuild
-        // it from what the live domain was actually started with.
-        if handle.guardian.is_none() && !handle.is_infra() {
+        // it from what the live domain was actually started with. Sandboxes
+        // never carry a guardian route.
+        if handle.is_sandbox() {
+            handle.guardian = None;
+        } else if handle.guardian.is_none() && !handle.is_infra() {
             handle.guardian = self.rebuild_guardian_route(&handle.vm_id, &facts);
         }
         if facts.vcpus != handle.cpu_count || facts.memory_mib != handle.memory_mb {
@@ -3499,17 +3648,20 @@ impl CvmLifecycle {
             if self.lock_handles()?.contains_key(&vm_id) {
                 continue; // pass 1 already accounted for it
             }
-            let facts = match self.driver.domain_xml(&domain_id).await {
-                Ok(xml) => match adopt::parse_domain_facts(&xml) {
-                    Ok(facts) => facts,
-                    Err(err) => {
-                        eprintln!(
-                            "hippius-miner-agent: re-adopt: ORPHAN vm={vm_id} domain XML \
-                             unparseable ({err}) — NOT tracked, its capacity is UNCOUNTED"
-                        );
-                        continue;
+            let (facts, is_sandbox) = match self.driver.domain_xml(&domain_id).await {
+                Ok(xml) => {
+                    let is_sandbox = xml_is_sandbox_domain(&xml);
+                    match adopt::parse_domain_facts(&xml) {
+                        Ok(facts) => (facts, is_sandbox),
+                        Err(err) => {
+                            eprintln!(
+                                "hippius-miner-agent: re-adopt: ORPHAN vm={vm_id} domain XML \
+                                 unparseable ({err}) — NOT tracked, its capacity is UNCOUNTED"
+                            );
+                            continue;
+                        }
                     }
-                },
+                }
                 Err(err) => {
                     eprintln!(
                         "hippius-miner-agent: re-adopt: ORPHAN vm={vm_id} dumpxml failed \
@@ -3535,15 +3687,23 @@ impl CvmLifecycle {
                 .map(|p| disk_size_gb(p))
                 .unwrap_or(0);
             let cid = facts.cid.unwrap_or(0);
-            // Hashes the boot artifacts — done before the lock.
-            let guardian_route = self.rebuild_guardian_route(&vm_id, &facts);
+            // Hashes the boot artifacts — done before the lock. Sandboxes
+            // never route to a customer guardian (`:19271` stays sealed).
+            let guardian_route = if is_sandbox {
+                None
+            } else {
+                self.rebuild_guardian_route(&vm_id, &facts)
+            };
             {
                 let mut handles = self.lock_handles()?;
                 if handles.contains_key(&vm_id) {
                     continue;
                 }
                 if cid >= crate::vsock::peer::MIN_GUEST_CID {
-                    if let Err(err) = self.cids.reserve(&vm_id, cid) {
+                    if let Err(err) = self
+                        .cids
+                        .reserve_adopted(&vm_id, cid, true, is_sandbox, false)
+                    {
                         eprintln!(
                             "hippius-miner-agent: re-adopt: ORPHAN vm={vm_id} CID {cid} \
                              unavailable ({err}) — NOT tracked, its capacity is UNCOUNTED"
@@ -3555,7 +3715,11 @@ impl CvmLifecycle {
                     vm_id.clone(),
                     CvmHandle {
                         vm_id: vm_id.clone(),
-                        profile: DomainProfile::Tenant,
+                        profile: if is_sandbox {
+                            DomainProfile::Sandbox
+                        } else {
+                            DomainProfile::Tenant
+                        },
                         domain_id: domain_id.clone(),
                         domain_uuid,
                         phase: CvmPhase::Running,
@@ -3575,6 +3739,13 @@ impl CvmLifecycle {
                         guardian: guardian_route,
                     },
                 );
+            }
+            if is_sandbox {
+                // Persist a durable `DomainProfile::Sandbox` snapshot for an
+                // orphan sandbox so a subsequent restart where `dumpxml`
+                // transiently fails still restores `DomainProfile::Sandbox`
+                // and seals its vsock CID from Pass 1.
+                self.persist_adopt_best_effort(&vm_id);
             }
             if let Some(disk) = &facts.writable_disk {
                 self.reconcile_vm_pool(&vm_id, disk);
@@ -4927,8 +5098,11 @@ impl CvmLifecycle {
         &self,
         cid: u32,
     ) -> std::result::Result<guardian::RouteBinding, &'static str> {
-        if self.cids.is_sandbox_cid(cid) {
-            return Err("sandbox-cid");
+        if self
+            .cids
+            .is_sandbox_kbs_sealed(cid, std::time::Instant::now())
+        {
+            return Err("sandbox-cid-sealed");
         }
         let handles = self.handles.lock().map_err(|_| "cid-lookup")?;
         let vm_id = match self.cids.owner_of(cid).map_err(|_| "cid-lookup")? {
@@ -4938,7 +5112,7 @@ impl CvmLifecycle {
         };
         let handle = handles.get(&vm_id).ok_or("cid-not-current")?;
         let live = matches!(handle.phase, CvmPhase::Launching | CvmPhase::Running);
-        if handle.cid != cid || handle.is_infra() || handle.is_sandbox() || !live {
+        if handle.cid != cid || handle.is_infra() || !live {
             return Err("cid-not-current");
         }
         let route = handle.guardian.clone().ok_or("no-guardian")?;
@@ -4947,6 +5121,103 @@ impl CvmLifecycle {
             vm_id,
             route,
         })
+    }
+
+    /// Snapshot `(vm_id, domain_uuid)` for a live (`Launching` or `Running`)
+    /// `DomainProfile::Sandbox` handle currently owning verified `cid`,
+    /// captured before an async upstream exchange on `:19266` so post-await
+    /// window arming, sealing, and `note_guest_up` apply only to that exact
+    /// domain incarnation.
+    pub fn sandbox_incarnation_for_cid(&self, cid: u32) -> Option<(VmId, String)> {
+        let handles = self.handles.lock().ok()?;
+        let vm_id = self.cids.vm_id_for_cid(cid).ok()??;
+        let handle = handles.get(&vm_id)?;
+        let live = matches!(handle.phase, CvmPhase::Launching | CvmPhase::Running);
+        if !handle.is_sandbox() || !live || handle.cid != cid {
+            return None;
+        }
+        Some((vm_id, handle.domain_uuid.as_str().to_string()))
+    }
+
+    /// Arm `cid`'s `45s` post-release KBS fallback window after a `2xx`
+    /// `/v1/kbs/release` ONLY if `vm_id` is STILL the live
+    /// `DomainProfile::Sandbox` handle owning `cid` on the exact `domain`
+    /// incarnation (`domain_uuid`) that initiated the release request.
+    pub fn arm_sandbox_kbs_window_for_incarnation(
+        &self,
+        cid: u32,
+        vm_id: &VmId,
+        domain: &str,
+        now: std::time::Instant,
+    ) -> bool {
+        let Ok(handles) = self.handles.lock() else {
+            return false;
+        };
+        let Some(handle) = handles.get(vm_id) else {
+            return false;
+        };
+        let live = matches!(handle.phase, CvmPhase::Launching | CvmPhase::Running);
+        if !handle.is_sandbox()
+            || !live
+            || handle.cid != cid
+            || handle.domain_uuid.as_str() != domain
+        {
+            return false;
+        }
+        self.cids
+            .note_sandbox_kbs_release_ok_for_vm(cid, vm_id, now)
+    }
+
+    /// Atomically seal `cid`'s boot-time release window (`:19266` and `:19271`)
+    /// — and, when `note_up` is `true`, record `note_guest_up` — ONLY if
+    /// `vm_id` is STILL the live `DomainProfile::Sandbox` handle owning `cid`
+    /// on the exact `domain` incarnation (`domain_uuid`) that initiated the
+    /// request (including when the `45s` post-release lazy deadline expired
+    /// while the confirm HTTP request was in flight).
+    pub fn seal_sandbox_kbs_for_incarnation(
+        &self,
+        cid: u32,
+        vm_id: &VmId,
+        domain: &str,
+        note_up: bool,
+    ) -> bool {
+        let Ok(handles) = self.handles.lock() else {
+            return false;
+        };
+        let Some(handle) = handles.get(vm_id) else {
+            return false;
+        };
+        let live = matches!(handle.phase, CvmPhase::Launching | CvmPhase::Running);
+        if !handle.is_sandbox()
+            || !live
+            || handle.cid != cid
+            || handle.domain_uuid.as_str() != domain
+        {
+            return false;
+        }
+        if self.cids.seal_sandbox_kbs_for_vm(cid, vm_id) {
+            if note_up {
+                self.guest_runs.note_guest_up(vm_id);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically seal `cid`'s boot-time release window and record
+    /// `note_guest_up` after a `2xx` `/v1/guardian/stamp/confirm` ONLY if
+    /// `vm_id` is STILL the live `DomainProfile::Sandbox` handle owning `cid`
+    /// on the exact `domain` incarnation (`domain_uuid`) that initiated the
+    /// confirm (including when the `45s` post-release lazy deadline expired
+    /// while the confirm HTTP request was in flight).
+    pub fn seal_sandbox_after_guardian_confirm(
+        &self,
+        cid: u32,
+        vm_id: &VmId,
+        domain: &str,
+    ) -> bool {
+        self.seal_sandbox_kbs_for_incarnation(cid, vm_id, domain, true)
     }
 
     /// Whether the reboot-watcher may `virsh start` `vm_id` after a
@@ -4963,9 +5234,9 @@ impl CvmLifecycle {
         let Ok(handles) = self.handles.lock() else {
             return false;
         };
-        handles
-            .get(vm_id)
-            .is_some_and(|h| h.phase == CvmPhase::Running && !h.cose_ticket.is_empty())
+        handles.get(vm_id).is_some_and(|h| {
+            !h.is_sandbox() && h.phase == CvmPhase::Running && !h.cose_ticket.is_empty()
+        })
     }
 
     /// Whether `vm_id` is a tracked tenant CVM currently in [`CvmPhase::Running`]
@@ -5052,6 +5323,34 @@ impl CvmLifecycle {
     pub fn tracked_count(&self) -> Result<usize> {
         Ok(self.lock_handles()?.len())
     }
+}
+
+/// Detect whether a libvirt domain XML describes an isolated confidential
+/// sandbox (`hippius-sandbox` network, `hvs<cid>` tap, or `02:68:77:` MAC
+/// prefix) during Pass-1 reconciliation and Pass-2 orphan adoption.
+fn xml_is_sandbox_domain(xml: &str) -> bool {
+    if xml.contains("<source network='hippius-sandbox'")
+        || xml.contains("<source network=\"hippius-sandbox\"")
+        || xml.contains("<target dev='hvs")
+        || xml.contains("<target dev=\"hvs")
+    {
+        return true;
+    }
+    adopt::sections(xml, "interface").iter().any(|block| {
+        let is_sbx_net = adopt::tag_attrs(block, "source")
+            .and_then(|a| adopt::attr(&a, "network"))
+            .is_some_and(|n| n == qemu_config::SANDBOX_NETWORK_NAME);
+        let is_sbx_tap = adopt::tag_attrs(block, "target")
+            .and_then(|a| adopt::attr(&a, "dev"))
+            .is_some_and(|d| d.starts_with(qemu_config::SANDBOX_TAP_PREFIX));
+        let is_sbx_mac = adopt::tag_attrs(block, "mac")
+            .and_then(|a| adopt::attr(&a, "address"))
+            .is_some_and(|m| {
+                m.to_ascii_lowercase()
+                    .starts_with(dhcp_reservation::SANDBOX_MAC_PREFIX)
+            });
+        is_sbx_net || is_sbx_tap || is_sbx_mac
+    })
 }
 
 /// Assert the locally-computed Infra launch digest equals the

@@ -1658,7 +1658,8 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
                         Arc::new(dialer),
                         progress.clone(),
                     )
-                    .with_cid_allocator(lifecycle.cid_allocator()),
+                    .with_cid_allocator(lifecycle.cid_allocator())
+                    .with_guest_runs(lifecycle.guest_runs()),
                 );
                 Some(tokio::spawn(
                     hippius_miner_agent::vsock::guardian_relay::run_guardian_relay_listener(
@@ -1742,6 +1743,9 @@ async fn serve(config: Config, identity: MinerIdentity) -> Result<()> {
                 custody: kbs
                     .custody_relay
                     .then(|| Arc::new(hippius_miner_agent::vsock::CustodyRelayGate::new())),
+                stopped_rate: Arc::new(hippius_miner_agent::vsock::StoppedAckRateLimiter::new()),
+                guest_runs: Some(lifecycle.guest_runs()),
+                lifecycle: Some(Arc::clone(&lifecycle)),
             });
             Some(tokio::spawn(
                 hippius_miner_agent::vsock::kbs_proxy::run_kbs_proxy_listener(

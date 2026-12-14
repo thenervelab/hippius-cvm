@@ -251,8 +251,8 @@ async fn a_launch_claims_records_holds_and_attaches_its_disks_by_virtual_serial(
     assert_eq!(record.disks[0].identity, "naa.2");
     assert_eq!(w.calls(), vec!["hold wwn-0x2", "hold wwn-0x1"]);
     let xml = w.xml("vm-a").await;
-    assert!(xml.contains("<source dev='/dev/disk/by-id/wwn-0x2'/>\n      <target dev='vdf' bus='virtio'/>\n      <serial>hippius-x0</serial>"));
-    assert!(xml.contains("<source dev='/dev/disk/by-id/wwn-0x1'/>\n      <target dev='vdg' bus='virtio'/>\n      <serial>hippius-x1</serial>"));
+    assert!(xml.contains("<source dev='/dev/disk/by-id/wwn-0x2'/>\n      <backingStore/>\n      <target dev='vdf' bus='virtio'/>\n      <serial>hippius-x0</serial>"));
+    assert!(xml.contains("<source dev='/dev/disk/by-id/wwn-0x1'/>\n      <backingStore/>\n      <target dev='vdg' bus='virtio'/>\n      <serial>hippius-x1</serial>"));
     // The guest never sees the device's own identity.
     assert!(!xml.contains("naa."));
     // Another VM cannot have them.
