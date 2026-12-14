@@ -423,7 +423,7 @@ impl CidAllocator {
 
     /// Whether `cid` may forward a KBS boot-release request at `now`.
     /// Non-sandbox CIDs return `true`; sandbox CIDs return `false` once
-    /// sealed by `/v1/kbs/volume-stamp/confirm` or after `45s` post-release.
+    /// sealed by volume/guardian stamp confirm or after `45s` post-release.
     pub fn sandbox_kbs_allowed(&self, cid: u32, now: Instant) -> bool {
         let Ok(mut state) = self.lock() else {
             return false;
@@ -441,6 +441,39 @@ impl CidAllocator {
         true
     }
 
+    /// `true` when `cid` is a sandbox CID whose boot-time release window
+    /// (`:19266` KBS and `:19271` GuardianRelay) is sealed — explicitly by
+    /// `/v1/kbs/volume-stamp/confirm` (`M0`/`M1`) or
+    /// `/v1/guardian/stamp/confirm` (`M2`), on startup re-adoption, after the
+    /// `45s` post-release fallback window, or fail-closed on a poisoned lock.
+    pub fn is_sandbox_kbs_sealed(&self, cid: u32, now: Instant) -> bool {
+        let Ok(mut state) = self.lock() else {
+            return true;
+        };
+        let Some(sbx) = state.sandbox_cids.get_mut(&cid) else {
+            return false;
+        };
+        if sbx.sealed {
+            return true;
+        }
+        if sbx.seal_after.is_some_and(|deadline| now >= deadline) {
+            sbx.sealed = true;
+            return true;
+        }
+        false
+    }
+
+    /// `true` when `cid` is a sandbox CID with an armed `45s` post-release
+    /// fallback deadline (`seal_after.is_some()`).
+    pub fn has_sandbox_kbs_deadline(&self, cid: u32) -> bool {
+        self.lock().is_ok_and(|state| {
+            state
+                .sandbox_cids
+                .get(&cid)
+                .is_some_and(|sbx| sbx.seal_after.is_some())
+        })
+    }
+
     /// Arm the `45s` post-release KBS deadline for a sandbox CID when
     /// `/v1/kbs/release` returns `2xx`.
     pub fn note_sandbox_kbs_release_ok(&self, cid: u32, now: Instant) {
@@ -453,14 +486,67 @@ impl CidAllocator {
         }
     }
 
-    /// Permanently seal KBS access for `cid` (called immediately when
-    /// `/v1/kbs/volume-stamp/confirm` completes on a sandbox CID).
+    /// Arm the `45s` post-release KBS deadline for `cid` ONLY if `cid` is
+    /// still a verified sandbox CID owned by `expected_vm`. Returns `true`
+    /// iff `cid` matched `expected_vm` (returns `false` without mutating
+    /// state if `cid` was released or reallocated to another VM).
+    pub fn note_sandbox_kbs_release_ok_for_vm(
+        &self,
+        cid: u32,
+        expected_vm: &VmId,
+        now: Instant,
+    ) -> bool {
+        let Ok(mut state) = self.lock() else {
+            return false;
+        };
+        if state.by_cid.get(&cid) != Some(expected_vm)
+            || state.unverified.contains(&cid)
+            || state.pending_create.contains(&cid)
+        {
+            return false;
+        }
+        let Some(sbx) = state.sandbox_cids.get_mut(&cid) else {
+            return false;
+        };
+        if !sbx.sealed && sbx.seal_after.is_none() {
+            sbx.seal_after = Some(now + SANDBOX_KBS_RELEASE_WINDOW);
+        }
+        true
+    }
+
+    /// Permanently seal `:19266` KBS boot-release and `:19271` GuardianRelay
+    /// access for `cid` (called immediately when `/v1/kbs/volume-stamp/confirm`
+    /// or `/v1/guardian/stamp/confirm` completes on a sandbox CID).
     pub fn seal_sandbox_kbs(&self, cid: u32) {
         if let Ok(mut state) = self.lock() {
             if let Some(sbx) = state.sandbox_cids.get_mut(&cid) {
                 sbx.sealed = true;
             }
         }
+    }
+
+    /// Atomically seal `:19266`/`:19271` boot-release access for `cid` ONLY if
+    /// `cid` is still a verified sandbox CID owned by `expected_vm`. Returns
+    /// `true` iff `cid` matched `expected_vm` and is now sealed (including when
+    /// the `45s` post-release lazy deadline had already flipped `sealed = true`
+    /// while `/v1/guardian/stamp/confirm` was in flight, so the live confirm
+    /// still records `note_guest_up`; returns `false` if `cid` was released or
+    /// reallocated to another VM).
+    pub fn seal_sandbox_kbs_for_vm(&self, cid: u32, expected_vm: &VmId) -> bool {
+        let Ok(mut state) = self.lock() else {
+            return false;
+        };
+        if state.by_cid.get(&cid) != Some(expected_vm)
+            || state.unverified.contains(&cid)
+            || state.pending_create.contains(&cid)
+        {
+            return false;
+        }
+        let Some(sbx) = state.sandbox_cids.get_mut(&cid) else {
+            return false;
+        };
+        sbx.sealed = true;
+        true
     }
 
     /// Who `cid` belongs to — distinguishing a verified owner from one

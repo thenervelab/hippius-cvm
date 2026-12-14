@@ -70,23 +70,27 @@ const EXPECTED_XML: &str = "\
     <disk type='file' device='disk'>
       <driver name='qemu' type='raw' cache='none'/>
       <source file='/var/lib/hippius-miner/cvm/kat-cvm.img'/>
+      <backingStore/>
       <target dev='vda' bus='virtio'/>
     </disk>
     <disk type='file' device='disk'>
       <driver name='qemu' type='raw' cache='none'/>
       <source file='/var/lib/hippius-miner/staging/rootfs.img'/>
+      <backingStore/>
       <target dev='vdb' bus='virtio'/>
       <readonly/>
     </disk>
     <disk type='file' device='disk'>
       <driver name='qemu' type='raw' cache='none'/>
       <source file='/var/lib/hippius-miner/staging/rootfs.verity'/>
+      <backingStore/>
       <target dev='vdc' bus='virtio'/>
       <readonly/>
     </disk>
     <disk type='file' device='disk'>
       <driver name='qemu' type='raw' cache='none'/>
       <source file='/var/lib/hippius-miner/state/kat-cvm.raw'/>
+      <backingStore/>
       <target dev='vdd' bus='virtio'/>
     </disk>
     <interface type='network'>
@@ -356,12 +360,14 @@ const EXPECTED_DEDICATED_DISKS: &str = "\
     <disk type='block' device='disk'>
       <driver name='qemu' type='raw' cache='none' io='native' discard='ignore'/>
       <source dev='/dev/disk/by-id/wwn-0x5000c500a1b2c3d4'/>
+      <backingStore/>
       <target dev='vdf' bus='virtio'/>
       <serial>hippius-x0</serial>
     </disk>
     <disk type='block' device='disk'>
       <driver name='qemu' type='raw' cache='none' io='native' discard='ignore'/>
       <source dev='/dev/disk/by-id/ata-ST18000NM000J_ZR5ABCDE'/>
+      <backingStore/>
       <target dev='vdg' bus='virtio'/>
       <serial>hippius-x2</serial>
     </disk>
@@ -457,4 +463,44 @@ fn validate_refuses_a_dedicated_disk_list_it_cannot_render_safely() {
         .map(|i| d(&format!("x{i}"), &format!("wwn-0x{i}")))
         .collect();
     assert_eq!(code(nine), "extra-disks-too-many");
+}
+
+#[test]
+fn golden_vda_starting_with_qcow2_magic_still_renders_raw_and_every_disk_has_backing_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let overlay = dir.path().join("golden-vda.img");
+    let mut header = b"QFI\xfb\x00\x00\x00\x03".to_vec();
+    header.extend_from_slice(&[0u8; 512]);
+    std::fs::write(&overlay, &header).unwrap();
+
+    let mut cfg = dedicated_config();
+    cfg.golden = true;
+    cfg.luks_disk_path = overlay;
+    assert!(cfg.validate().is_ok());
+
+    let xml = cfg.to_libvirt_xml();
+    assert!(
+        !xml.contains("type='qcow2'"),
+        "golden vda must never probe guest-writable bytes as qcow2: {xml}"
+    );
+    assert!(xml.contains("<driver name='qemu' type='raw' cache='none'/>"));
+
+    let disk_count = xml.matches("<disk ").count();
+    assert_eq!(disk_count, 6);
+    assert_eq!(xml.matches("<backingStore/>").count(), disk_count);
+    for block in xml.split("<disk ").skip(1) {
+        let body = block.split("</disk>").next().unwrap();
+        assert!(
+            body.contains("<backingStore/>"),
+            "missing <backingStore/> in disk block: {body}"
+        );
+    }
+
+    // Legacy configuration with vde also carries <backingStore/> on every disk.
+    let mut legacy_with_vde = dedicated_config();
+    legacy_with_vde.data_disk_path = Some(PathBuf::from("/var/lib/hippius-miner/data/kat-cvm.img"));
+    legacy_with_vde.data_disk_size_gb = 20;
+    let legacy_xml = legacy_with_vde.to_libvirt_xml();
+    assert_eq!(legacy_xml.matches("<disk ").count(), 7);
+    assert_eq!(legacy_xml.matches("<backingStore/>").count(), 7);
 }

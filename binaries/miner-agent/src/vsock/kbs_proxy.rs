@@ -130,6 +130,103 @@ pub struct ProxyBackends {
     /// off: custody paths are answered locally `503 custody-disabled`
     /// and never reach the KBS.
     pub custody: Option<Arc<CustodyRelayGate>>,
+    /// Per-CID sliding-window rate limiter on `/v1/lifecycle/stopped` so a
+    /// sealed sandbox or rogue guest cannot flood the control plane over
+    /// the host mesh via `:19266`.
+    pub stopped_rate: Arc<StoppedAckRateLimiter>,
+    /// Optional guest-run tracker: when a sandbox CID completes
+    /// `/v1/kbs/volume-stamp/confirm` and its KBS access is sealed, records
+    /// `note_guest_up` so guest poweroff settles as `stop` rather than
+    /// `poweroff-before-userspace` (sandboxes are rejected on `:5000`).
+    pub guest_runs: Option<Arc<crate::lifecycle::power_policy::GuestRuns>>,
+    /// Optional live lifecycle handle: binds post-await sandbox `45s` window
+    /// arming, KBS sealing, and `note_guest_up` on `:19266` to the exact
+    /// `(src_cid, vm_id, domain_uuid)` incarnation captured before awaiting
+    /// guest framing or the upstream backend (falling back to `CidAllocator`
+    /// owner `VmId` binding when `None` in standalone unit tests).
+    pub lifecycle: Option<Arc<crate::lifecycle::CvmLifecycle>>,
+}
+
+/// Maximum time a `:19266` connection may spend delivering its framed request
+/// before being dropped (`read-timeout`), preventing silent connections from
+/// parking per-CID or global permits indefinitely.
+pub const KBS_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum concurrent `:19266` connections from a single guest CID, checked
+/// before acquiring from the host-wide [`super::MAX_INFLIGHT_GUEST_CONNS`]
+/// semaphore so one noisy guest cannot starve co-hosted VMs' boots, keepalives
+/// or custody renewals.
+pub const MAX_KBS_CONNS_PER_CID: usize = super::MAX_CONNS_PER_GUEST;
+
+/// Maximum `/v1/lifecycle/stopped` forwards allowed per source CID within
+/// [`STOPPED_ACK_WINDOW`]. A clean shutdown sends one ack (with at most a
+/// couple of retries); four per minute leaves generous retry slack while
+/// stopping floods.
+pub const STOPPED_ACK_MAX_PER_WINDOW: usize = 4;
+
+/// Sliding window for [`STOPPED_ACK_MAX_PER_WINDOW`].
+pub const STOPPED_ACK_WINDOW: Duration = Duration::from_secs(60);
+
+/// Upper bound on distinct CIDs tracked simultaneously in
+/// [`StoppedAckRateLimiter`].
+pub const STOPPED_ACK_MAX_TRACKED_CIDS: usize = 1024;
+
+/// Per-source-CID sliding-window rate limiter for `/v1/lifecycle/stopped`.
+pub struct StoppedAckRateLimiter {
+    windows: Mutex<HashMap<u32, Vec<Instant>>>,
+    max_per_window: usize,
+    window: Duration,
+}
+
+impl Default for StoppedAckRateLimiter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StoppedAckRateLimiter {
+    pub fn new() -> Self {
+        Self::with_limit(STOPPED_ACK_MAX_PER_WINDOW, STOPPED_ACK_WINDOW)
+    }
+
+    pub fn with_limit(max_per_window: usize, window: Duration) -> Self {
+        Self {
+            windows: Mutex::new(HashMap::new()),
+            max_per_window,
+            window,
+        }
+    }
+
+    /// Consume one `/v1/lifecycle/stopped` slot for `src_cid` at `now`.
+    /// Returns `false` if `src_cid` has already exhausted its window budget
+    /// (or if the lock is poisoned / tracking table is saturated by active
+    /// senders).
+    pub fn try_acquire(&self, src_cid: u32, now: Instant) -> bool {
+        let Ok(mut windows) = self.windows.lock() else {
+            return false;
+        };
+        if !windows.contains_key(&src_cid) && windows.len() >= STOPPED_ACK_MAX_TRACKED_CIDS {
+            windows.retain(|_, hits| {
+                hits.retain(|t| now.saturating_duration_since(*t) < self.window);
+                !hits.is_empty()
+            });
+            if windows.len() >= STOPPED_ACK_MAX_TRACKED_CIDS {
+                return false;
+            }
+        }
+        let hits = windows.entry(src_cid).or_default();
+        hits.retain(|t| now.saturating_duration_since(*t) < self.window);
+        if hits.len() >= self.max_per_window {
+            return false;
+        }
+        hits.push(now);
+        true
+    }
+
+    /// Number of CIDs currently holding non-expired timestamps (tests / diagnostics).
+    pub fn tracked(&self) -> usize {
+        self.windows.lock().map(|w| w.len()).unwrap_or(0)
+    }
 }
 
 /// Custody requests a single VM may burst before the bucket empties.
@@ -378,7 +475,7 @@ where
 /// `/v1/kbs/volume-stamp/confirm` completes or `45s` after
 /// `/v1/kbs/release` returns `2xx`.
 pub async fn handle_kbs_proxy_conn_for_cid<S>(
-    mut stream: S,
+    stream: S,
     backends: &ProxyBackends,
     vm_id: Option<&str>,
     src_cid: u32,
@@ -387,9 +484,70 @@ pub async fn handle_kbs_proxy_conn_for_cid<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let req = match read_framed(&mut stream, MAX_REQUEST_BYTES).await {
-        Ok(bytes) => bytes,
-        Err(class) => return KbsProxyOutcome::Refused(class),
+    handle_kbs_proxy_conn_with_timeout(
+        stream,
+        backends,
+        vm_id,
+        src_cid,
+        allocator,
+        KBS_READ_TIMEOUT,
+    )
+    .await
+}
+
+#[derive(Clone, Debug)]
+struct SandboxIncarnation {
+    vm_id: crate::lifecycle::VmId,
+    domain_uuid: Option<String>,
+}
+
+async fn handle_kbs_proxy_conn_with_timeout<S>(
+    stream: S,
+    backends: &ProxyBackends,
+    vm_id: Option<&str>,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+    read_timeout: Duration,
+) -> KbsProxyOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_kbs_proxy_conn_with_incarnation(
+        stream,
+        backends,
+        vm_id,
+        src_cid,
+        allocator,
+        read_timeout,
+        None,
+    )
+    .await
+}
+
+async fn handle_kbs_proxy_conn_with_incarnation<S>(
+    mut stream: S,
+    backends: &ProxyBackends,
+    vm_id: Option<&str>,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+    read_timeout: Duration,
+    accepted_incarnation: Option<SandboxIncarnation>,
+) -> KbsProxyOutcome
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let sandbox_incarnation = accepted_incarnation.or_else(|| {
+        allocator
+            .is_some_and(|a| a.is_sandbox_cid(src_cid))
+            .then(|| capture_sandbox_incarnation(backends, vm_id, src_cid, allocator))
+            .flatten()
+    });
+    let req = match tokio::time::timeout(read_timeout, read_framed(&mut stream, MAX_REQUEST_BYTES))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(class)) => return KbsProxyOutcome::Refused(class),
+        Err(_) => return KbsProxyOutcome::Refused("read-timeout"),
     };
     let (req, representation) = match decode_request(&req) {
         Ok(decoded) => decoded,
@@ -455,13 +613,17 @@ where
     // else (the KBS paths) to the KBS. The miner NEVER decodes the body
     // either way (§5.6) — it forwards opaque bytes + the verbatim query.
     let backend: &dyn KbsBackend = if is_lifecycle_path(&req.path) {
-        match backends.vali.as_deref() {
-            Some(b) => b,
+        let Some(b) = backends.vali.as_deref() else {
             // No `[lifecycle]` config ⇒ the stopped-ack path is refused
             // rather than mis-routed. Fail-closed: the migration just
             // times out vali-side (never advances on a dropped ack).
-            None => return KbsProxyOutcome::Refused("no-vali-backend"),
+            return KbsProxyOutcome::Refused("no-vali-backend");
+        };
+        if !backends.stopped_rate.try_acquire(src_cid, Instant::now()) {
+            return refuse_with_status(&mut stream, 429, "stopped-rate-limited", representation)
+                .await;
         }
+        b
     } else {
         backends.kbs.as_ref()
     };
@@ -478,22 +640,39 @@ where
             // `L4`: seal `:19266` permanently on a sandbox CID even if
             // `/v1/kbs/volume-stamp/confirm` hits a KBS transport error, so no
             // residual 45s fallback window remains open (the guest fails closed
-            // on `sandbox-*` confirm failure).
+            // on `sandbox-*` confirm failure) — bound to the exact domain
+            // incarnation captured before the await so a stale error never
+            // seals a reallocated CID or a relaunched incarnation.
             if is_sandbox && is_volume_stamp_confirm {
-                if let Some(alloc) = allocator {
-                    alloc.seal_sandbox_kbs(src_cid);
-                }
+                let _ = seal_sandbox_for_incarnation(
+                    backends,
+                    src_cid,
+                    allocator,
+                    sandbox_incarnation.as_ref(),
+                    false,
+                );
             }
             return KbsProxyOutcome::Refused("kbs-transport");
         }
     };
+    let mut sandbox_release_current = true;
     if is_sandbox {
-        if let Some(alloc) = allocator {
-            if is_volume_stamp_confirm {
-                alloc.seal_sandbox_kbs(src_cid);
-            } else if is_kbs_release && (200..300).contains(&status) {
-                alloc.note_sandbox_kbs_release_ok(src_cid, Instant::now());
-            }
+        if is_volume_stamp_confirm {
+            let _ = seal_sandbox_for_incarnation(
+                backends,
+                src_cid,
+                allocator,
+                sandbox_incarnation.as_ref(),
+                (200..300).contains(&status),
+            );
+        } else if is_kbs_release && (200..300).contains(&status) {
+            sandbox_release_current = arm_sandbox_window_for_incarnation(
+                backends,
+                src_cid,
+                allocator,
+                sandbox_incarnation.as_ref(),
+                Instant::now(),
+            );
         }
     }
     // Display-only, fail-open, NON-blocking boot-progress side-channel:
@@ -503,7 +682,7 @@ where
     // guest's vm_id. Spawned detached so it can NEVER delay (or fail) the
     // release exchange — the guest's response is written below regardless.
     // Absent sink / vm_id ⇒ no-op.
-    if is_kbs_release && status == 200 {
+    if is_kbs_release && status == 200 && (!is_sandbox || sandbox_release_current) {
         if let (Some(sink), Some(vm_id)) = (backends.progress.as_ref(), vm_id) {
             let sink = Arc::clone(sink);
             let vm_id = vm_id.to_string();
@@ -592,6 +771,85 @@ where
     }
 }
 
+fn capture_sandbox_incarnation(
+    backends: &ProxyBackends,
+    vm_id: Option<&str>,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+) -> Option<SandboxIncarnation> {
+    if let Some(lc) = backends.lifecycle.as_deref() {
+        let (live_vm, domain_uuid) = lc.sandbox_incarnation_for_cid(src_cid)?;
+        if vm_id.is_some_and(|expected| expected != live_vm.as_str()) {
+            return None;
+        }
+        return Some(SandboxIncarnation {
+            vm_id: live_vm,
+            domain_uuid: Some(domain_uuid),
+        });
+    }
+    let owner_vm = allocator.and_then(|a| a.vm_id_for_cid(src_cid).ok().flatten())?;
+    if vm_id.is_some_and(|expected| expected != owner_vm.as_str()) {
+        return None;
+    }
+    Some(SandboxIncarnation {
+        vm_id: owner_vm,
+        domain_uuid: None,
+    })
+}
+
+fn seal_sandbox_for_incarnation(
+    backends: &ProxyBackends,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+    incarnation: Option<&SandboxIncarnation>,
+    note_up: bool,
+) -> bool {
+    let Some(inc) = incarnation else {
+        return false;
+    };
+    if let (Some(lc), Some(domain)) = (backends.lifecycle.as_deref(), inc.domain_uuid.as_deref()) {
+        return lc.seal_sandbox_kbs_for_incarnation(src_cid, &inc.vm_id, domain, note_up);
+    }
+    if backends.lifecycle.is_some() {
+        return false;
+    }
+    let Some(alloc) = allocator else {
+        return false;
+    };
+    if alloc.seal_sandbox_kbs_for_vm(src_cid, &inc.vm_id) {
+        if note_up {
+            if let Some(runs) = backends.guest_runs.as_deref() {
+                runs.note_guest_up(&inc.vm_id);
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn arm_sandbox_window_for_incarnation(
+    backends: &ProxyBackends,
+    src_cid: u32,
+    allocator: Option<&CidAllocator>,
+    incarnation: Option<&SandboxIncarnation>,
+    now: Instant,
+) -> bool {
+    let Some(inc) = incarnation else {
+        return false;
+    };
+    if let (Some(lc), Some(domain)) = (backends.lifecycle.as_deref(), inc.domain_uuid.as_deref()) {
+        return lc.arm_sandbox_kbs_window_for_incarnation(src_cid, &inc.vm_id, domain, now);
+    }
+    if backends.lifecycle.is_some() {
+        return false;
+    }
+    let Some(alloc) = allocator else {
+        return false;
+    };
+    alloc.note_sandbox_kbs_release_ok_for_vm(src_cid, &inc.vm_id, now)
+}
+
 async fn refuse_sandbox_kbs<S>(
     stream: &mut S,
     class: &'static str,
@@ -600,8 +858,20 @@ async fn refuse_sandbox_kbs<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    refuse_with_status(stream, 403, class, representation).await
+}
+
+async fn refuse_with_status<S>(
+    stream: &mut S,
+    status: u16,
+    class: &'static str,
+    representation: ProxyWireRepresentation,
+) -> KbsProxyOutcome
+where
+    S: AsyncWrite + Unpin,
+{
     let response = KbsProxyResponse {
-        status: 403,
+        status,
         body: ByteBuf::from(class.as_bytes().to_vec()),
     };
     let _ = write_response(stream, &response, representation).await;
@@ -738,6 +1008,7 @@ pub async fn run_kbs_proxy_listener(
     eprintln!("hippius-miner-agent: kbs-proxy: up");
 
     let permits = Arc::new(tokio::sync::Semaphore::new(super::MAX_INFLIGHT_GUEST_CONNS));
+    let per_cid = super::per_cid::PerCidLimiter::new(MAX_KBS_CONNS_PER_CID);
     let mut conns: JoinSet<()> = JoinSet::new();
 
     loop {
@@ -753,10 +1024,6 @@ pub async fn run_kbs_proxy_listener(
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         continue;
                     }
-                };
-                let permit = match Arc::clone(&permits).try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => { drop(stream); continue; }
                 };
                 let src_cid = addr.cid();
                 // Only a CID the agent assigned to a live tenant CVM.
@@ -778,21 +1045,51 @@ pub async fn run_kbs_proxy_listener(
                         continue;
                     }
                 };
+                // Enforce per-CID concurrency BEFORE acquiring a host-wide
+                // permit so one guest CID cannot exhaust all 256 host permits.
+                let Some(cid_permit) = per_cid.try_acquire(src_cid) else {
+                    log_proxy(src_cid, &KbsProxyOutcome::Refused("per-cid-cap"));
+                    drop(stream);
+                    continue;
+                };
+                let permit = match Arc::clone(&permits).try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => {
+                        log_proxy(src_cid, &KbsProxyOutcome::Refused("at-capacity"));
+                        drop(stream);
+                        continue;
+                    }
+                };
+                let accepted_incarnation = allocator
+                    .is_sandbox_cid(src_cid)
+                    .then(|| {
+                        capture_sandbox_incarnation(
+                            backends.as_ref(),
+                            vm_id.as_ref().map(|v| v.as_str()),
+                            src_cid,
+                            Some(allocator.as_ref()),
+                        )
+                    })
+                    .flatten();
                 let backends = Arc::clone(&backends);
                 let allocator_conn = Arc::clone(&allocator);
                 conns.spawn(async move {
                     let _permit = permit;
-                    let outcome = handle_kbs_proxy_conn_for_cid(
+                    let _cid_permit = cid_permit;
+                    let outcome = handle_kbs_proxy_conn_with_incarnation(
                         stream,
                         backends.as_ref(),
                         vm_id.as_ref().map(|v| v.as_str()),
                         src_cid,
                         Some(allocator_conn.as_ref()),
+                        KBS_READ_TIMEOUT,
+                        accepted_incarnation,
                     )
                     .await;
                     log_proxy(src_cid, &outcome);
                 });
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
         }
         while conns.try_join_next().is_some() {}
     }
@@ -850,6 +1147,9 @@ mod tests {
             vali: None,
             progress: None,
             custody: None,
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: None,
+            lifecycle: None,
         }
     }
 
@@ -860,6 +1160,9 @@ mod tests {
             vali: Some(vali),
             progress: None,
             custody: None,
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: None,
+            lifecycle: None,
         }
     }
 
@@ -874,6 +1177,9 @@ mod tests {
             vali: None,
             progress: Some(progress),
             custody: None,
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: None,
+            lifecycle: None,
         }
     }
 
@@ -1317,6 +1623,9 @@ mod tests {
             vali: Some(vali),
             progress: Some(sink.clone()),
             custody: None,
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: None,
+            lifecycle: None,
         };
         let (outcome, _) = exchange_with_vm(&req, backends, Some("vm-eol")).await;
         assert_eq!(outcome, KbsProxyOutcome::Forwarded { status: 202 });
@@ -1355,6 +1664,9 @@ mod tests {
             vali: Some(vali),
             progress: None,
             custody: Some(Arc::new(CustodyRelayGate::new())),
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: None,
+            lifecycle: None,
         }
     }
 
@@ -1468,6 +1780,9 @@ mod tests {
             vali: None,
             progress: None,
             custody: Some(gate),
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: None,
+            lifecycle: None,
         };
         let (outcome, resp) = exchange_with_vm(
             &custody_req(hippius_types::kbs_vsock::KBS_CUSTODY_RENEW_PATH),
@@ -1783,5 +2098,559 @@ mod tests {
             );
             assert_eq!(resp.unwrap().status, 403, "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn silent_connection_is_dropped_after_read_timeout() {
+        let (_client, server) = tokio::io::duplex(4096);
+        let backends = both(Arc::new(PanicBackend), Arc::new(PanicBackend));
+        let outcome = handle_kbs_proxy_conn_with_timeout(
+            server,
+            &backends,
+            Some("vm-silent"),
+            7,
+            None,
+            Duration::from_millis(25),
+        )
+        .await;
+        assert_eq!(outcome, KbsProxyOutcome::Refused("read-timeout"));
+    }
+
+    #[test]
+    fn per_cid_limiter_caps_kbs_concurrency_before_host_semaphore() {
+        let per_cid = super::super::per_cid::PerCidLimiter::new(MAX_KBS_CONNS_PER_CID);
+        let global = Arc::new(tokio::sync::Semaphore::new(
+            super::super::MAX_INFLIGHT_GUEST_CONNS,
+        ));
+
+        let mut held = Vec::new();
+        for _ in 0..MAX_KBS_CONNS_PER_CID {
+            let cid_p = per_cid.try_acquire(11).expect("within per-CID cap");
+            let glob_p = Arc::clone(&global).try_acquire_owned().unwrap();
+            held.push((cid_p, glob_p));
+        }
+        // Fifth connection from CID 11 is refused BEFORE touching the global semaphore.
+        assert!(per_cid.try_acquire(11).is_none());
+        assert_eq!(
+            global.available_permits(),
+            super::super::MAX_INFLIGHT_GUEST_CONNS - MAX_KBS_CONNS_PER_CID
+        );
+        // Neighbour CID 12 is completely unaffected.
+        assert!(per_cid.try_acquire(12).is_some());
+    }
+
+    #[tokio::test]
+    async fn stopped_ack_is_rate_limited_per_src_cid() {
+        let alloc = CidAllocator::new();
+        let vm_a = crate::lifecycle::VmId::new("sbx-rate-a").unwrap();
+        let vm_b = crate::lifecycle::VmId::new("sbx-rate-b").unwrap();
+        let cid_a = alloc.allocate_for(&vm_a, true).unwrap();
+        let cid_b = alloc.allocate_for(&vm_b, true).unwrap();
+        assert!(alloc.mark_verified(&vm_a, cid_a).unwrap());
+        assert!(alloc.mark_verified(&vm_b, cid_b).unwrap());
+
+        let limiter = Arc::new(StoppedAckRateLimiter::new());
+        let stopped = KbsProxyRequest {
+            path: "/v1/lifecycle/stopped?vm_id=sbx-rate-a&generation=1".to_string(),
+            body: ByteBuf::from(vec![0xBB; 32]),
+        };
+
+        for _ in 0..STOPPED_ACK_MAX_PER_WINDOW {
+            let mut b = both(
+                Arc::new(PanicBackend),
+                Arc::new(StubBackend::new(202, vec![])),
+            );
+            b.stopped_rate = Arc::clone(&limiter);
+            let (outcome, resp) =
+                exchange_for_cid(&stopped, b, Some("sbx-rate-a"), cid_a, &alloc).await;
+            assert_eq!(outcome, KbsProxyOutcome::Forwarded { status: 202 });
+            assert_eq!(resp.unwrap().status, 202);
+        }
+
+        // Next request from cid_a within the 60s window is refused 429 locally (vali untouched).
+        let mut b_over = both(Arc::new(PanicBackend), Arc::new(PanicBackend));
+        b_over.stopped_rate = Arc::clone(&limiter);
+        let (outcome, resp) =
+            exchange_for_cid(&stopped, b_over, Some("sbx-rate-a"), cid_a, &alloc).await;
+        assert_eq!(outcome, KbsProxyOutcome::Refused("stopped-rate-limited"));
+        assert_eq!(resp.unwrap().status, 429);
+
+        // Neighbour cid_b still forwards normally.
+        let mut b_neighbour = both(
+            Arc::new(PanicBackend),
+            Arc::new(StubBackend::new(202, vec![])),
+        );
+        b_neighbour.stopped_rate = Arc::clone(&limiter);
+        let (outcome_b, resp_b) =
+            exchange_for_cid(&stopped, b_neighbour, Some("sbx-rate-b"), cid_b, &alloc).await;
+        assert_eq!(outcome_b, KbsProxyOutcome::Forwarded { status: 202 });
+        assert_eq!(resp_b.unwrap().status, 202);
+    }
+
+    #[test]
+    fn stopped_ack_rate_limiter_expires_window_and_bounds_tracking() {
+        let gate = StoppedAckRateLimiter::with_limit(4, Duration::from_secs(60));
+        let t0 = Instant::now();
+        for _ in 0..4 {
+            assert!(gate.try_acquire(9, t0));
+        }
+        assert!(!gate.try_acquire(9, t0 + Duration::from_secs(59)));
+        assert!(gate.try_acquire(9, t0 + Duration::from_secs(60)));
+    }
+
+    #[tokio::test]
+    async fn sandbox_volume_stamp_confirm_records_note_guest_up() {
+        use crate::lifecycle::power_policy::{self, GuestRuns, PoweroffVerdict, ShutdownCause};
+        use crate::orders::OnGuestPoweroff;
+
+        let alloc = CidAllocator::new();
+        let vm = crate::lifecycle::VmId::new("sbx-up-1").unwrap();
+        let cid = alloc.allocate_for(&vm, true).unwrap();
+        assert!(alloc.mark_verified(&vm, cid).unwrap());
+
+        let runs = Arc::new(GuestRuns::new());
+        runs.begin_run(&vm, 1_000);
+
+        let mut backends = both(
+            Arc::new(StubBackend::new(200, vec![])),
+            Arc::new(PanicBackend),
+        );
+        backends.guest_runs = Some(Arc::clone(&runs));
+
+        let confirm = KbsProxyRequest {
+            path: "/v1/kbs/volume-stamp/confirm".to_string(),
+            body: ByteBuf::from(vec![1u8]),
+        };
+        let (outcome, _) =
+            exchange_for_cid(&confirm, backends, Some("sbx-up-1"), cid, &alloc).await;
+        assert_eq!(outcome, KbsProxyOutcome::Forwarded { status: 200 });
+
+        runs.note_shutdown(&vm, ShutdownCause::GuestPoweroff, Some(2_000));
+        let evidence = runs.take(&vm);
+        assert!(evidence.guest_up, "volume-stamp/confirm must mark guest_up");
+        assert_eq!(
+            power_policy::decide(OnGuestPoweroff::Stop, evidence),
+            PoweroffVerdict::StayStopped
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_kbs_release_or_confirm_never_arms_seals_or_marks_up_reallocated_or_relaunched_sandbox(
+    ) {
+        use crate::lifecycle::power_policy::ShutdownCause;
+        use crate::lifecycle::{CvmLifecycle, HostResources, MockLaunchDigest, MockLibvirtDriver};
+        use crate::orders::{LaunchOrder, NetSpec};
+        use std::path::PathBuf;
+        use tokio::sync::Notify;
+
+        struct GatedKbs {
+            entered: Notify,
+            release: Notify,
+            outcome: Result<(u16, Vec<u8>), ()>,
+        }
+
+        impl GatedKbs {
+            fn new(outcome: Result<(u16, Vec<u8>), ()>) -> Arc<Self> {
+                Arc::new(Self {
+                    entered: Notify::new(),
+                    release: Notify::new(),
+                    outcome,
+                })
+            }
+        }
+
+        #[async_trait]
+        impl KbsBackend for GatedKbs {
+            async fn post(&self, _path: &str, _body: &[u8]) -> Result<(u16, Vec<u8>), ()> {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                self.outcome.clone()
+            }
+        }
+
+        fn cose_ticket() -> Vec<u8> {
+            use ciborium::value::Value;
+            use coset::{iana, CborSerializable, CoseSign1Builder, HeaderBuilder};
+            let payload = Value::Map(vec![
+                (Value::Text("v".into()), Value::Integer(2.into())),
+                (Value::Text("flavor".into()), Value::Text("medium".into())),
+            ]);
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(&payload, &mut buf).unwrap();
+            CoseSign1Builder::new()
+                .protected(
+                    HeaderBuilder::new()
+                        .algorithm(iana::Algorithm::EdDSA)
+                        .build(),
+                )
+                .payload(buf)
+                .create_signature(b"", |_| vec![0u8; 64])
+                .build()
+                .to_vec()
+                .unwrap()
+        }
+
+        fn sandbox_order(vm: &str) -> LaunchOrder {
+            LaunchOrder {
+                vm_id: crate::lifecycle::VmId::new(vm).unwrap(),
+                ovmf_path: PathBuf::from("/var/lib/hippius-miner/ovmf.fd"),
+                kernel_path: PathBuf::from("/var/lib/hippius-miner/vmlinuz"),
+                initrd_path: PathBuf::from("/var/lib/hippius-miner/initrd"),
+                cmdline: "console=hvc0 quiet".into(),
+                luks_disk_path: PathBuf::from(format!("/var/lib/hippius-miner/{vm}.img")),
+                luks_disk_size_gb: 10,
+                data_disk_size_gb: 0,
+                rootfs_data_path: PathBuf::from("/var/lib/hippius-miner/rootfs.img"),
+                rootfs_hash_path: PathBuf::from("/var/lib/hippius-miner/rootfs.verity"),
+                cpu_count: 2,
+                memory_mb: 2048,
+                cose_ticket: ByteBuf::from(cose_ticket()),
+                require_existing_disks: false,
+                guardian_ep: None,
+                net: Some(NetSpec {
+                    cap_mbps: None,
+                    isolate: true,
+                    sandbox_bridge: true,
+                }),
+                on_guest_poweroff: None,
+                os_pool: None,
+                extra_disks: Vec::new(),
+            }
+        }
+
+        crate::snp_config::install_for_tests(crate::snp_config::SnpCpuConfig {
+            cbitpos: 51,
+            reduced_phys_bits: 1,
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let lc = Arc::new(
+            CvmLifecycle::new_with_poll(
+                Arc::new(MockLibvirtDriver::new()),
+                Arc::new(MockLaunchDigest::fixed([4u8; 48])),
+                HostResources {
+                    total_cpus: 64,
+                    total_memory_mb: 1 << 20,
+                    total_disk_gb: 0,
+                },
+                Duration::from_millis(1),
+                5,
+            )
+            .skip_state_disk_provision_for_tests()
+            .with_state_disk_root(tmp.path().to_path_buf()),
+        );
+
+        let make_backends = |kbs: Arc<dyn KbsBackend>, lc: &Arc<CvmLifecycle>| ProxyBackends {
+            kbs,
+            vali: None,
+            progress: None,
+            custody: None,
+            stopped_rate: Arc::new(StoppedAckRateLimiter::new()),
+            guest_runs: Some(lc.guest_runs()),
+            lifecycle: Some(Arc::clone(lc)),
+        };
+
+        // -----------------------------------------------------------------
+        // Case 1: Sandbox A tears down and Sandbox B reallocates the same CID
+        // while A's `/v1/kbs/release` (200), `/v1/kbs/volume-stamp/confirm`
+        // (200), and `/v1/kbs/volume-stamp/confirm` (transport Err) are in flight.
+        // -----------------------------------------------------------------
+        let vm_a = lc.launch(sandbox_order("sbx-kbs-race-a")).await.unwrap();
+        let cid = lc
+            .cid_allocator()
+            .cid_for_vm(&vm_a)
+            .unwrap()
+            .expect("Sandbox A allocated a CID");
+        lc.guest_runs().begin_run(&vm_a, 1_000);
+
+        let gated_rel_a = GatedKbs::new(Ok((200, vec![0xAA])));
+        let gated_conf_ok_a = GatedKbs::new(Ok((200, vec![])));
+        let gated_conf_err_a = GatedKbs::new(Err(()));
+
+        let rel_entered = gated_rel_a.entered.notified();
+        let conf_ok_entered = gated_conf_ok_a.entered.notified();
+        let conf_err_entered = gated_conf_err_a.entered.notified();
+
+        let alloc = lc.cid_allocator();
+        let b_rel = make_backends(gated_rel_a.clone(), &lc);
+        let alloc_rel = Arc::clone(&alloc);
+        let inflight_rel = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/release".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(&req, b_rel, Some("sbx-kbs-race-a"), cid, &alloc_rel).await
+        });
+
+        let b_conf_ok = make_backends(gated_conf_ok_a.clone(), &lc);
+        let alloc_conf_ok = Arc::clone(&alloc);
+        let inflight_conf_ok = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/volume-stamp/confirm".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(&req, b_conf_ok, Some("sbx-kbs-race-a"), cid, &alloc_conf_ok).await
+        });
+
+        let b_conf_err = make_backends(gated_conf_err_a.clone(), &lc);
+        let alloc_conf_err = Arc::clone(&alloc);
+        let inflight_conf_err = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/volume-stamp/confirm".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(
+                &req,
+                b_conf_err,
+                Some("sbx-kbs-race-a"),
+                cid,
+                &alloc_conf_err,
+            )
+            .await
+        });
+
+        tokio::join!(rel_entered, conf_ok_entered, conf_err_entered);
+
+        // Tear down Sandbox A and launch Sandbox B on the exact same `cid`.
+        lc.stop(&vm_a, false).await.unwrap();
+        let vm_b = lc.launch(sandbox_order("sbx-kbs-race-b")).await.unwrap();
+        assert_eq!(
+            lc.cid_allocator().cid_for_vm(&vm_b).unwrap(),
+            Some(cid),
+            "Sandbox B must reuse Sandbox A's freed CID"
+        );
+        lc.guest_runs().begin_run(&vm_b, 2_000);
+
+        gated_rel_a.release.notify_waiters();
+        gated_conf_ok_a.release.notify_waiters();
+        gated_conf_err_a.release.notify_waiters();
+
+        let (out_rel, _) = inflight_rel.await.unwrap();
+        let (out_conf_ok, _) = inflight_conf_ok.await.unwrap();
+        let (out_conf_err, _) = inflight_conf_err.await.unwrap();
+        assert_eq!(out_rel, KbsProxyOutcome::Forwarded { status: 200 });
+        assert_eq!(out_conf_ok, KbsProxyOutcome::Forwarded { status: 200 });
+        assert_eq!(out_conf_err, KbsProxyOutcome::Refused("kbs-transport"));
+
+        // Sandbox B's reused CID must have NEITHER the 45s window armed NOR KBS sealed,
+        // and Sandbox B must NOT have been marked `guest_up`.
+        assert!(
+            !alloc.has_sandbox_kbs_deadline(cid),
+            "stale release from Sandbox A must not arm 45s deadline on Sandbox B's reused CID"
+        );
+        assert!(
+            !alloc.is_sandbox_kbs_sealed(cid, Instant::now()),
+            "stale confirm from Sandbox A must not seal Sandbox B's reused CID"
+        );
+        assert!(alloc.sandbox_kbs_allowed(cid, Instant::now()));
+
+        lc.stop(&vm_b, false).await.unwrap();
+        lc.guest_runs()
+            .note_shutdown(&vm_b, ShutdownCause::GuestPoweroff, Some(2_500));
+        assert!(
+            !lc.guest_runs().take(&vm_b).guest_up,
+            "stale confirm from Sandbox A must not mark Sandbox B guest_up"
+        );
+
+        // -----------------------------------------------------------------
+        // Case 2: Same `VmId` stops and relaunches with a new `domain_uuid`
+        // on the same CID while incarnation 1's release & confirm are in flight.
+        // -----------------------------------------------------------------
+        let vm_same_1 = lc.launch(sandbox_order("sbx-kbs-relaunch")).await.unwrap();
+        let cid_same = lc.cid_allocator().cid_for_vm(&vm_same_1).unwrap().unwrap();
+        let (_, uuid_1) = lc
+            .sandbox_incarnation_for_cid(cid_same)
+            .expect("incarnation 1 live");
+        lc.guest_runs().begin_run(&vm_same_1, 3_000);
+
+        let gated_rel_1 = GatedKbs::new(Ok((200, vec![0xAA])));
+        let gated_conf_1 = GatedKbs::new(Ok((200, vec![])));
+        let rel_1_entered = gated_rel_1.entered.notified();
+        let conf_1_entered = gated_conf_1.entered.notified();
+
+        let b_rel_1 = make_backends(gated_rel_1.clone(), &lc);
+        let alloc_rel_1 = Arc::clone(&alloc);
+        let inflight_rel_1 = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/release".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(
+                &req,
+                b_rel_1,
+                Some("sbx-kbs-relaunch"),
+                cid_same,
+                &alloc_rel_1,
+            )
+            .await
+        });
+
+        let b_conf_1 = make_backends(gated_conf_1.clone(), &lc);
+        let alloc_conf_1 = Arc::clone(&alloc);
+        let inflight_conf_1 = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/volume-stamp/confirm".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(
+                &req,
+                b_conf_1,
+                Some("sbx-kbs-relaunch"),
+                cid_same,
+                &alloc_conf_1,
+            )
+            .await
+        });
+
+        tokio::join!(rel_1_entered, conf_1_entered);
+
+        // Stop incarnation 1 and relaunch the SAME `VmId` with a fresh `domain_uuid`.
+        lc.stop(&vm_same_1, false).await.unwrap();
+        let vm_same_2 = lc.launch(sandbox_order("sbx-kbs-relaunch")).await.unwrap();
+        assert_eq!(
+            lc.cid_allocator().cid_for_vm(&vm_same_2).unwrap(),
+            Some(cid_same),
+            "incarnation 2 must reuse cid_same"
+        );
+        let (_, uuid_2) = lc
+            .sandbox_incarnation_for_cid(cid_same)
+            .expect("incarnation 2 live");
+        assert_ne!(uuid_1, uuid_2, "relaunch must carry a distinct domain_uuid");
+        lc.guest_runs().begin_run(&vm_same_2, 4_000);
+
+        // Complete incarnation 1's delayed HTTP responses.
+        gated_rel_1.release.notify_waiters();
+        gated_conf_1.release.notify_waiters();
+        assert_eq!(
+            inflight_rel_1.await.unwrap().0,
+            KbsProxyOutcome::Forwarded { status: 200 }
+        );
+        assert_eq!(
+            inflight_conf_1.await.unwrap().0,
+            KbsProxyOutcome::Forwarded { status: 200 }
+        );
+
+        // Incarnation 2 must remain un-armed, unsealed, and NOT marked `guest_up`.
+        assert!(
+            !alloc.has_sandbox_kbs_deadline(cid_same),
+            "incarnation 1 delayed release must not arm 45s window on incarnation 2"
+        );
+        assert!(
+            !alloc.is_sandbox_kbs_sealed(cid_same, Instant::now()),
+            "incarnation 1 delayed confirm must not seal incarnation 2"
+        );
+        assert!(alloc.sandbox_kbs_allowed(cid_same, Instant::now()));
+        assert!(
+            !lc.guest_runs().take(&vm_same_2).guest_up,
+            "incarnation 1 delayed confirm must not mark incarnation 2 guest_up"
+        );
+
+        // Now incarnation 2 performs its OWN release + confirm and seals cleanly.
+        lc.guest_runs().begin_run(&vm_same_2, 4_100);
+        let (out_rel_2, _) = exchange_for_cid(
+            &KbsProxyRequest {
+                path: "/v1/kbs/release".into(),
+                body: ByteBuf::from(vec![1u8]),
+            },
+            make_backends(Arc::new(StubBackend::new(200, vec![0xBB])), &lc),
+            Some("sbx-kbs-relaunch"),
+            cid_same,
+            &alloc,
+        )
+        .await;
+        assert_eq!(out_rel_2, KbsProxyOutcome::Forwarded { status: 200 });
+        assert!(alloc.has_sandbox_kbs_deadline(cid_same));
+
+        let (out_conf_2, _) = exchange_for_cid(
+            &KbsProxyRequest {
+                path: "/v1/kbs/volume-stamp/confirm".into(),
+                body: ByteBuf::from(vec![1u8]),
+            },
+            make_backends(Arc::new(StubBackend::new(200, vec![])), &lc),
+            Some("sbx-kbs-relaunch"),
+            cid_same,
+            &alloc,
+        )
+        .await;
+        assert_eq!(out_conf_2, KbsProxyOutcome::Forwarded { status: 200 });
+        assert!(alloc.is_sandbox_kbs_sealed(cid_same, Instant::now()));
+        lc.guest_runs()
+            .note_shutdown(&vm_same_2, ShutdownCause::GuestPoweroff, Some(4_500));
+        assert!(lc.guest_runs().take(&vm_same_2).guest_up);
+    }
+
+    #[tokio::test]
+    async fn no_lifecycle_fallback_binds_post_await_sandbox_window_and_seal_to_captured_cid_owner()
+    {
+        use crate::lifecycle::power_policy::GuestRuns;
+        use tokio::sync::Notify;
+
+        struct GatedOk {
+            entered: Notify,
+            release: Notify,
+        }
+        #[async_trait]
+        impl KbsBackend for GatedOk {
+            async fn post(&self, _p: &str, _b: &[u8]) -> Result<(u16, Vec<u8>), ()> {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                Ok((200, vec![]))
+            }
+        }
+
+        let alloc = Arc::new(CidAllocator::new());
+        let vm_a = crate::lifecycle::VmId::new("sbx-fallback-a").unwrap();
+        let vm_b = crate::lifecycle::VmId::new("sbx-fallback-b").unwrap();
+        let cid = alloc.allocate_for(&vm_a, true).unwrap();
+        assert!(alloc.mark_verified(&vm_a, cid).unwrap());
+
+        let runs = Arc::new(GuestRuns::new());
+        let gated_rel = Arc::new(GatedOk {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let gated_conf = Arc::new(GatedOk {
+            entered: Notify::new(),
+            release: Notify::new(),
+        });
+        let rel_entered = gated_rel.entered.notified();
+        let conf_entered = gated_conf.entered.notified();
+
+        let mut b_rel = both(gated_rel.clone(), Arc::new(PanicBackend));
+        b_rel.guest_runs = Some(Arc::clone(&runs));
+        let alloc_rel = Arc::clone(&alloc);
+        let t_rel = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/release".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(&req, b_rel, Some("sbx-fallback-a"), cid, &alloc_rel).await
+        });
+
+        let mut b_conf = both(gated_conf.clone(), Arc::new(PanicBackend));
+        b_conf.guest_runs = Some(Arc::clone(&runs));
+        let alloc_conf = Arc::clone(&alloc);
+        let t_conf = tokio::spawn(async move {
+            let req = KbsProxyRequest {
+                path: "/v1/kbs/volume-stamp/confirm".into(),
+                body: ByteBuf::from(vec![1u8]),
+            };
+            exchange_for_cid(&req, b_conf, Some("sbx-fallback-a"), cid, &alloc_conf).await
+        });
+
+        tokio::join!(rel_entered, conf_entered);
+
+        // Release `vm_a` and reallocate `cid` to `vm_b`.
+        alloc.release(&vm_a).unwrap();
+        assert_eq!(alloc.allocate_for(&vm_b, true).unwrap(), cid);
+        assert!(alloc.mark_verified(&vm_b, cid).unwrap());
+        runs.begin_run(&vm_b, 2_000);
+
+        gated_rel.release.notify_waiters();
+        gated_conf.release.notify_waiters();
+        let _ = tokio::join!(t_rel, t_conf);
+
+        assert!(!alloc.has_sandbox_kbs_deadline(cid));
+        assert!(!alloc.is_sandbox_kbs_sealed(cid, Instant::now()));
+        assert!(!runs.take(&vm_b).guest_up);
     }
 }

@@ -201,7 +201,7 @@ fn dest_disk_xml(dst: &Path) -> Result<String> {
         .ok_or(MinerAgentError::StorageMove("move-pool-unknown"))?;
     Ok(format!(
         "<disk type='file' device='disk'>\n  <driver name='qemu' type='raw' cache='none'/>\n  \
-         <source file='{path}'/>\n</disk>\n"
+         <source file='{path}'/>\n  <backingStore/>\n</disk>\n"
     ))
 }
 

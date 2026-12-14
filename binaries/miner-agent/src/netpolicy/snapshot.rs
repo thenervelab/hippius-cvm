@@ -238,6 +238,14 @@ table inet hippius_guest {
 		elements = { 1.1.1.1, 8.8.4.4/31,
 			     9.9.9.0/24 }
 	}
+	set sandbox_new_ct {
+		type ipv4_addr
+		size 4096 # count 2
+		flags dynamic,timeout
+		timeout 1m
+		elements = { 192.168.123.17 limit rate over 1200/minute burst 600 packets timeout 1m expires 48s120ms,
+		             192.168.123.42 limit rate over 1200/minute burst 600 packets timeout 1m expires 31s005ms }
+	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
 		oifname \"wt0\" ct state established,related counter accept
@@ -246,6 +254,8 @@ table inet hippius_guest {
 		iifname { \"virbr-sbx\", \"virbr0\" } oifname != \"bond_public\" counter comment \"guest-not-uplink\"
 		iifname { \"virbr-sbx\", \"virbr0\" } oifname \"bond_public\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter comment \"guest-private-egress\"
 		iifname { \"virbr-sbx\", \"virbr0\" } oifname \"bond_public\" ip daddr @blocked_v4 counter comment \"guest-hippius-infra\"
+		iifname \"virbr-sbx\" ip daddr != 192.168.123.1 meta l4proto { udp, tcp } th dport 53 counter comment \"sandbox-direct-dns\"
+		iifname \"virbr-sbx\" ct state new update @sandbox_new_ct { ip saddr limit rate over 1200/minute burst 600 packets } counter comment \"sandbox-ct-rate\"
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
@@ -270,12 +280,20 @@ table inet hippius_guest {
 		elements = { 1.1.1.1, 8.8.4.4/31,
 			     9.9.9.0/24 }
 	}
+	set sandbox_new_ct {
+		type ipv4_addr
+		size 4096
+		flags dynamic,timeout
+		timeout 1m
+	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
 		iifname { \"virbr0\", \"virbr-sbx\" } meta nfproto ipv6 counter comment \"guest-ipv6\"
 		iifname { \"virbr0\", \"virbr-sbx\" } oifname != \"bond_public\" counter comment \"guest-not-uplink\"
 		iifname { \"virbr0\", \"virbr-sbx\" } oifname \"bond_public\" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter comment \"guest-private-egress\"
 		iifname { \"virbr0\", \"virbr-sbx\" } oifname \"bond_public\" ip daddr @blocked_v4 counter comment \"guest-hippius-infra\"
+		iifname \"virbr-sbx\" ip daddr != 192.168.123.1 meta l4proto { tcp, udp } th dport 53 counter comment \"sandbox-direct-dns\"
+		iifname \"virbr-sbx\" ct state new update @sandbox_new_ct { ip saddr limit rate over 1200/minute burst 600 packets } counter comment \"sandbox-ct-rate\"
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
@@ -304,9 +322,16 @@ table bridge hippius_guest_br {
 		flags dynamic,timeout
 		timeout 1m
 	}
+	set sandbox_dhcp {
+		type ifname
+		size 4096
+		flags dynamic,timeout
+		timeout 1m
+	}
 	chain prerouting {
 		type filter hook prerouting priority filter - 10; policy accept;
 		iifname \"hvs*\" arp saddr ip 192.168.123.1 counter comment \"sandbox-arp-gw-spoof\"
+		iifname \"hvs*\" udp dport 67 update @sandbox_dhcp { iifname limit rate over 30/minute burst 15 packets } counter comment \"sandbox-dhcp-rate\"
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
@@ -321,7 +346,7 @@ table bridge hippius_guest_br {
 }
 ";
 
-    /// The meters once guests have asked for DNS and opened outbound SSH,
+    /// The meters once guests have asked for DNS, DHCP and opened outbound SSH,
     /// with the anonymous SMTP port set printed in another hash order.
     pub(crate) const LIVE_METER: &str = "\
 table bridge hippius_guest_br {
@@ -340,9 +365,17 @@ table bridge hippius_guest_br {
 		elements = { \"vnet33\" limit rate over 30/minute burst 15 packets timeout 1m expires 52s101ms,
 		             \"hvt12\" limit rate over 30/minute burst 15 packets timeout 1m expires 19s800ms }
 	}
+	set sandbox_dhcp {
+		type ifname
+		size 4096 # count 1
+		flags dynamic,timeout
+		timeout 1m
+		elements = { \"hvs5\" limit rate over 30/minute burst 15 packets timeout 1m expires 55s010ms }
+	}
 	chain prerouting {
 		type filter hook prerouting priority filter - 10; policy accept;
 		iifname \"hvs*\" arp saddr ip 192.168.123.1 counter comment \"sandbox-arp-gw-spoof\"
+		iifname \"hvs*\" udp dport 67 update @sandbox_dhcp { iifname limit rate over 30/minute burst 15 packets } counter comment \"sandbox-dhcp-rate\"
 	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
@@ -403,6 +436,14 @@ table bridge hippius_guest_br {
         assert_ne!(
             normalise(&LIVE_METER.replace("30/minute", "60/minute")),
             bridge_loaded
+        );
+        assert_ne!(
+            normalise(&LIVE_INET.replace("1200/minute", "2400/minute")),
+            loaded
+        );
+        assert_ne!(
+            normalise(&LIVE_INET.replace("sandbox-direct-dns", "sandbox-dns-tampered")),
+            loaded
         );
     }
 

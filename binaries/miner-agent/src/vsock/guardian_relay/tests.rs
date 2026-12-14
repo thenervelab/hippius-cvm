@@ -1344,42 +1344,356 @@ async fn the_production_dialer_never_dials_a_host_local_endpoint() {
 }
 
 #[tokio::test]
-async fn sandbox_cid_is_dropped_at_admit_before_reading_any_frame() {
-    use tokio::io::AsyncWriteExt;
+async fn m2_sandbox_allows_boot_time_guardian_relay_then_seals_on_stamp_confirm() {
+    use crate::lifecycle::power_policy::{self, PoweroffVerdict, ShutdownCause};
+    use crate::orders::{NetSpec, OnGuestPoweroff};
 
-    // Even if a route source had a route for `cid`, `GuardianRelay::admit`
-    // checks `!is_sandbox_cid` up front (both Unverified and Verified) and
-    // drops the connection on port 0x4B47 without reading or dialling.
-    let alloc = Arc::new(CidAllocator::new());
-    let vm = VmId::new("sbx-guardian-1").unwrap();
-    let cid = alloc.allocate_for(&vm, true).unwrap();
+    let lc = lifecycle();
+    let mut sbx_order = order("sbx-m2-1", Some(EP_A));
+    sbx_order.net = Some(NetSpec {
+        cap_mbps: None,
+        isolate: true,
+        sandbox_bridge: true,
+    });
+    let vm = lc.launch(sbx_order).await.unwrap();
+    assert!(lc.is_sandbox_vm(&vm));
+    let cid = cid_of(&lc, "sbx-m2-1");
+    assert!(lc.cid_allocator().is_sandbox_cid(cid));
+    assert!(!lc
+        .cid_allocator()
+        .is_sandbox_kbs_sealed(cid, Instant::now()));
+
+    lc.guest_runs().begin_run(&vm, 1_000);
 
     let guardian = FakeGuardian::answering(Ok((200, vec![0xa0])));
-    let r = relay(
-        FakeRoutes::one(cid, "sbx-guardian-1", EP_A),
+    let r = GuardianRelay::new(lc.clone(), guardian.clone(), None)
+        .with_cid_allocator(lc.cid_allocator())
+        .with_guest_runs(lc.guest_runs());
+
+    // 1. Boot-time initramfs requests (`/v1/guardian/recipe`, `/v1/guardian/nonce`,
+    //    `/v1/guardian/release`) succeed while the sandbox CID is unsealed.
+    let (rec_out, rec_resp) = exchange(&r, cid, GUARDIAN_RECIPE_PATH, &[]).await;
+    assert_eq!(rec_out, GuardianRelayOutcome::Recipe);
+    assert_eq!(rec_resp.unwrap().status, 200);
+
+    for path in [GUARDIAN_NONCE_PATH, GUARDIAN_RELEASE_PATH] {
+        let (out, resp) = exchange(&r, cid, path, b"req").await;
+        assert_eq!(
+            out,
+            GuardianRelayOutcome::Forwarded { status: 200 },
+            "{path}"
+        );
+        assert_eq!(resp.unwrap().status, 200, "{path}");
+    }
+    assert!(!lc
+        .cid_allocator()
+        .is_sandbox_kbs_sealed(cid, Instant::now()));
+
+    // 2. `/v1/guardian/stamp/confirm` returning `2xx` immediately seals BOTH
+    //    `:19271` (`GuardianRelay`) and `:19266` (`kbs_proxy` boot-release paths)
+    //    AND marks `guest_up` so guest poweroff settles as `StayStopped`.
+    let (conf_out, conf_resp) = exchange(&r, cid, GUARDIAN_STAMP_CONFIRM_PATH, b"confirm").await;
+    assert_eq!(conf_out, GuardianRelayOutcome::Forwarded { status: 200 });
+    assert_eq!(conf_resp.unwrap().status, 200);
+    assert!(lc
+        .cid_allocator()
+        .is_sandbox_kbs_sealed(cid, Instant::now()));
+    assert!(!lc.cid_allocator().sandbox_kbs_allowed(cid, Instant::now()));
+
+    let calls_before_seal = guardian.calls().len();
+    assert_eq!(calls_before_seal, 3);
+
+    // 3. Post-pivot userspace gets zero access to `:19271`: dropped unread at `admit()`.
+    assert_eq!(r.admit(cid).err(), Some("sandbox-cid-sealed"));
+    for path in [
+        GUARDIAN_RECIPE_PATH,
+        GUARDIAN_NONCE_PATH,
+        GUARDIAN_RELEASE_PATH,
+        GUARDIAN_STAMP_CONFIRM_PATH,
+    ] {
+        let (out, resp) = exchange(&r, cid, path, b"post-pivot").await;
+        assert_eq!(
+            out,
+            GuardianRelayOutcome::Dropped("sandbox-cid-sealed"),
+            "{path}"
+        );
+        assert!(resp.is_none(), "{path}");
+    }
+    assert_eq!(guardian.calls().len(), calls_before_seal);
+
+    // 4. `guest_runs` recorded `guest_up` from the M2 guardian stamp confirm.
+    lc.guest_runs()
+        .note_shutdown(&vm, ShutdownCause::GuestPoweroff, Some(2_000));
+    let evidence = lc.guest_runs().take(&vm);
+    assert!(
+        evidence.guest_up,
+        "guardian stamp confirm must record guest_up"
+    );
+    assert_eq!(
+        power_policy::decide(OnGuestPoweroff::Stop, evidence),
+        PoweroffVerdict::StayStopped
+    );
+}
+
+#[tokio::test]
+async fn m0_unsealed_sandbox_and_sealed_or_expired_sandbox_are_dropped_unread() {
+    use tokio::io::AsyncWriteExt;
+
+    let alloc = Arc::new(CidAllocator::new());
+
+    // 1. M0 sandbox (unsealed, no GuardianRoute): dropped unread with `no-guardian`.
+    let vm_m0 = VmId::new("sbx-m0-1").unwrap();
+    let cid_m0 = alloc.allocate_for(&vm_m0, true).unwrap();
+    assert!(alloc.mark_verified(&vm_m0, cid_m0).unwrap());
+    let guardian = FakeGuardian::answering(Ok((200, vec![0xa0])));
+    let r_m0 = relay(
+        FakeRoutes::of(HashMap::from([(cid_m0, Err("no-guardian"))])),
         guardian.clone(),
         None,
     )
     .with_cid_allocator(Arc::clone(&alloc));
+    assert_eq!(r_m0.admit(cid_m0).err(), Some("no-guardian"));
 
-    // Unverified sandbox CID: rejected immediately at admit.
-    assert_eq!(r.admit(cid).err(), Some("sandbox-cid"));
-    let (mut client1, server1) = tokio::io::duplex(4096);
-    client1.write_all(&[0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
-    assert_eq!(
-        serve_guardian_conn(server1, &r, cid).await,
-        GuardianRelayOutcome::Dropped("sandbox-cid")
-    );
-    assert!(guardian.calls().is_empty());
+    // 2. M1 sandbox (or 45s fallback expiry): unverified CID is dropped unread
+    //    with `cid-unverified`; once verified, guardian release is allowed until
+    //    `seal_sandbox_kbs` or the 45s post-release window expires, after which
+    //    `:19271` drops unread with `sandbox-cid-sealed` even when a route exists.
+    let vm_m1 = VmId::new("sbx-m1-1").unwrap();
+    let cid_m1 = alloc.allocate_for(&vm_m1, true).unwrap();
+    let r_m1 = relay(
+        FakeRoutes::one(cid_m1, "sbx-m1-1", EP_A),
+        guardian.clone(),
+        None,
+    )
+    .with_cid_allocator(Arc::clone(&alloc));
+    assert_eq!(r_m1.admit(cid_m1).err(), Some("cid-unverified"));
+    assert!(alloc.mark_verified(&vm_m1, cid_m1).unwrap());
 
-    // Verified sandbox CID: also rejected immediately at admit.
-    assert!(alloc.mark_verified(&vm, cid).unwrap());
-    assert_eq!(r.admit(cid).err(), Some("sandbox-cid"));
-    let (mut client2, server2) = tokio::io::duplex(4096);
-    client2.write_all(&[0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
+    // Before M1's `/v1/kbs/volume-stamp/confirm`: guardian release allowed.
+    let (pre_out, _) = exchange(&r_m1, cid_m1, GUARDIAN_RELEASE_PATH, b"m1").await;
+    assert_eq!(pre_out, GuardianRelayOutcome::Forwarded { status: 200 });
+    assert_eq!(guardian.calls().len(), 1);
+
+    // M1 confirms stamp on `:19266` -> `seal_sandbox_kbs(cid_m1)`.
+    alloc.seal_sandbox_kbs(cid_m1);
+    assert_eq!(r_m1.admit(cid_m1).err(), Some("sandbox-cid-sealed"));
+    let (mut client, server) = tokio::io::duplex(4096);
+    client.write_all(&[0, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
     assert_eq!(
-        serve_guardian_conn(server2, &r, cid).await,
-        GuardianRelayOutcome::Dropped("sandbox-cid")
+        serve_guardian_conn(server, &r_m1, cid_m1).await,
+        GuardianRelayOutcome::Dropped("sandbox-cid-sealed")
     );
-    assert!(guardian.calls().is_empty());
+    assert_eq!(guardian.calls().len(), 1);
+
+    // 3. 45s post-release fallback timer seals `:19271` if confirm never arrived.
+    let vm_exp = VmId::new("sbx-exp-1").unwrap();
+    let cid_exp = alloc.allocate_for(&vm_exp, true).unwrap();
+    assert!(alloc.mark_verified(&vm_exp, cid_exp).unwrap());
+    alloc.note_sandbox_kbs_release_ok(
+        cid_exp,
+        Instant::now() - crate::vsock::peer::SANDBOX_KBS_RELEASE_WINDOW - Duration::from_secs(1),
+    );
+    let r_exp = relay(
+        FakeRoutes::one(cid_exp, "sbx-exp-1", EP_A),
+        guardian.clone(),
+        None,
+    )
+    .with_cid_allocator(Arc::clone(&alloc));
+    assert_eq!(r_exp.admit(cid_exp).err(), Some("sandbox-cid-sealed"));
+    assert_eq!(guardian.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn delayed_stamp_confirm_from_torn_down_sandbox_never_seals_reallocated_cid() {
+    use crate::orders::NetSpec;
+    use tokio::sync::Notify;
+
+    struct GatedGuardian {
+        entered_ep_a: Notify,
+        release_ep_a: Notify,
+        calls: StdMutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait]
+    impl GuardianDialer for GatedGuardian {
+        async fn post(
+            &self,
+            endpoint: &str,
+            path: &str,
+            _body: &[u8],
+        ) -> Result<(u16, Vec<u8>), DialError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((endpoint.to_string(), path.to_string()));
+            if endpoint == EP_A && path == GUARDIAN_STAMP_CONFIRM_PATH {
+                self.entered_ep_a.notify_waiters();
+                self.release_ep_a.notified().await;
+            }
+            Ok((200, vec![0xa0]))
+        }
+    }
+
+    let lc = lifecycle();
+    let mut order_a = order("sbx-race-a", Some(EP_A));
+    order_a.net = Some(NetSpec {
+        cap_mbps: None,
+        isolate: true,
+        sandbox_bridge: true,
+    });
+    let vm_a = lc.launch(order_a).await.unwrap();
+    let cid = cid_of(&lc, "sbx-race-a");
+    lc.guest_runs().begin_run(&vm_a, 1_000);
+
+    let gated = Arc::new(GatedGuardian {
+        entered_ep_a: Notify::new(),
+        release_ep_a: Notify::new(),
+        calls: StdMutex::new(Vec::new()),
+    });
+    let r = Arc::new(
+        GuardianRelay::new(lc.clone(), gated.clone(), None)
+            .with_cid_allocator(lc.cid_allocator())
+            .with_guest_runs(lc.guest_runs()),
+    );
+
+    // 1. Sandbox A starts an in-flight `/v1/guardian/stamp/confirm` on `cid`.
+    let entered_fut = gated.entered_ep_a.notified();
+    let r_inflight = Arc::clone(&r);
+    let inflight_a = tokio::spawn(async move {
+        exchange(&r_inflight, cid, GUARDIAN_STAMP_CONFIRM_PATH, b"confirm-a").await
+    });
+    entered_fut.await;
+
+    // 2. While Sandbox A's HTTP confirm is paused in-flight, Sandbox A stops
+    //    and Sandbox B launches, reusing the exact same `cid`!
+    lc.stop(&vm_a, false).await.unwrap();
+    let mut order_b = order("sbx-race-b", Some(EP_B));
+    order_b.net = Some(NetSpec {
+        cap_mbps: None,
+        isolate: true,
+        sandbox_bridge: true,
+    });
+    let vm_b = lc.launch(order_b).await.unwrap();
+    assert_eq!(cid_of(&lc, "sbx-race-b"), cid, "Sandbox B must reuse cid");
+    lc.guest_runs().begin_run(&vm_b, 2_000);
+
+    // 3. Sandbox A's late HTTP confirm returns `200 OK`.
+    gated.release_ep_a.notify_waiters();
+    let (out_a, _) = inflight_a.await.unwrap();
+    assert_eq!(out_a, GuardianRelayOutcome::Forwarded { status: 200 });
+
+    // 4. Sandbox B's reused `cid` MUST NOT be sealed, and Sandbox B MUST NOT
+    //    have been falsely marked `guest_up`!
+    assert!(
+        !lc.cid_allocator()
+            .is_sandbox_kbs_sealed(cid, Instant::now()),
+        "late confirm from torn-down Sandbox A must never seal Sandbox B's reused CID"
+    );
+    assert!(lc.cid_allocator().sandbox_kbs_allowed(cid, Instant::now()));
+
+    // 5. Sandbox B completes its own boot-time guardian release + confirm on `cid`,
+    //    routing exclusively to `EP_B` and sealing only upon Sandbox B's confirm.
+    let (rel_b, _) = exchange(&r, cid, GUARDIAN_RELEASE_PATH, b"rel-b").await;
+    assert_eq!(rel_b, GuardianRelayOutcome::Forwarded { status: 200 });
+    assert!(!lc
+        .cid_allocator()
+        .is_sandbox_kbs_sealed(cid, Instant::now()));
+
+    let (conf_b, _) = exchange(&r, cid, GUARDIAN_STAMP_CONFIRM_PATH, b"confirm-b").await;
+    assert_eq!(conf_b, GuardianRelayOutcome::Forwarded { status: 200 });
+    assert!(lc
+        .cid_allocator()
+        .is_sandbox_kbs_sealed(cid, Instant::now()));
+    assert_eq!(r.admit(cid).err(), Some("sandbox-cid-sealed"));
+}
+
+#[tokio::test]
+async fn late_stamp_confirm_completing_after_45s_fallback_deadline_still_records_guest_up() {
+    use crate::lifecycle::power_policy::{self, PoweroffVerdict, ShutdownCause};
+    use crate::orders::{NetSpec, OnGuestPoweroff};
+    use tokio::sync::Notify;
+
+    struct SlowConfirmGuardian {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl GuardianDialer for SlowConfirmGuardian {
+        async fn post(
+            &self,
+            _endpoint: &str,
+            _path: &str,
+            _body: &[u8],
+        ) -> Result<(u16, Vec<u8>), DialError> {
+            self.entered.notify_waiters();
+            self.release.notified().await;
+            Ok((200, vec![0xa0]))
+        }
+    }
+
+    let lc = lifecycle();
+    let mut sbx_order = order("sbx-late-confirm", Some(EP_A));
+    sbx_order.net = Some(NetSpec {
+        cap_mbps: None,
+        isolate: true,
+        sandbox_bridge: true,
+    });
+    let vm = lc.launch(sbx_order).await.unwrap();
+    let cid = cid_of(&lc, "sbx-late-confirm");
+    lc.guest_runs().begin_run(&vm, 1_000);
+
+    let slow = Arc::new(SlowConfirmGuardian {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let r = Arc::new(
+        GuardianRelay::new(lc.clone(), slow.clone(), None)
+            .with_cid_allocator(lc.cid_allocator())
+            .with_guest_runs(lc.guest_runs()),
+    );
+
+    // 1. `/v1/guardian/stamp/confirm` is admitted before the 45s post-release
+    //    fallback deadline (`t = 40s`) and enters the outbound HTTP exchange.
+    let entered_fut = slow.entered.notified();
+    let r_conn = Arc::clone(&r);
+    let inflight = tokio::spawn(async move {
+        exchange(&r_conn, cid, GUARDIAN_STAMP_CONFIRM_PATH, b"confirm").await
+    });
+    entered_fut.await;
+
+    // 2. While the HTTP confirm is still in flight (`t = 50s > 45s`), the 45s
+    //    post-release fallback deadline expires and lazily flips the seal bit!
+    lc.cid_allocator().note_sandbox_kbs_release_ok(
+        cid,
+        Instant::now() - crate::vsock::peer::SANDBOX_KBS_RELEASE_WINDOW - Duration::from_secs(5),
+    );
+    assert!(
+        lc.cid_allocator()
+            .is_sandbox_kbs_sealed(cid, Instant::now()),
+        "45s fallback deadline has already lazily flipped sealed=true while confirm is in flight"
+    );
+
+    // 3. The guardian returns `200 OK` at `t = 50s`; `(cid, vm_id, domain_uuid)`
+    //    still belongs to this live sandbox incarnation, so `note_guest_up` MUST
+    //    still be recorded!
+    slow.release.notify_waiters();
+    let (out, resp) = inflight.await.unwrap();
+    assert_eq!(out, GuardianRelayOutcome::Forwarded { status: 200 });
+    assert_eq!(resp.unwrap().status, 200);
+    assert!(lc
+        .cid_allocator()
+        .is_sandbox_kbs_sealed(cid, Instant::now()));
+
+    lc.guest_runs()
+        .note_shutdown(&vm, ShutdownCause::GuestPoweroff, Some(2_000));
+    let evidence = lc.guest_runs().take(&vm);
+    assert!(
+        evidence.guest_up,
+        "confirm completing 2xx after the 45s lazy fallback seal must still record guest_up"
+    );
+    assert_eq!(
+        power_policy::decide(OnGuestPoweroff::Stop, evidence),
+        PoweroffVerdict::StayStopped
+    );
 }

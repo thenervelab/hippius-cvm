@@ -164,6 +164,22 @@ pub fn record_guest_poweroff(state_root: &Path, vm_id: &VmId, now: u64) -> Resul
     })
 }
 
+/// Mark a single-use sandbox VM as terminally stopped at `now`, pinning
+/// `on_guest_poweroff = Stop` even if no prior policy file existed (e.g. an
+/// orphan-adopted sandbox).
+pub fn record_sandbox_poweroff(state_root: &Path, vm_id: &VmId, now: u64) -> Result<()> {
+    locked(|| {
+        write(
+            state_root,
+            vm_id,
+            &PolicyRecord {
+                on_guest_poweroff: OnGuestPoweroff::Stop,
+                guest_poweroff_at: Some(now),
+            },
+        )
+    })
+}
+
 /// Whether the VM was left stopped after its guest powered off. A record
 /// that cannot be read answers `false`: the probe then reports a plain
 /// "down", which vali treats as before.

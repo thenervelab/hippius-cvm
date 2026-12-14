@@ -1188,24 +1188,625 @@ async fn sandbox_bridge_launch_isolates_network_and_locks_down_vsock_across_read
         "{xml}"
     );
 
-    // Host vsock gates treat CID as sandbox and refuse guardian relay even if guardian_ep was present.
+    // Host vsock gates treat CID as sandbox; M0 sandboxes have no guardian route (`no-guardian`).
     assert!(lc.cid_allocator().is_sandbox_cid(sbx_cid));
-    assert_eq!(lc.guardian_route_for_cid(sbx_cid), Err("sandbox-cid"));
+    assert_eq!(lc.guardian_route_for_cid(sbx_cid), Err("no-guardian"));
 
-    // Agent restart / re-adoption preserves sandbox CID lockdown with KBS permanently sealed.
+    // Agent restart / re-adoption preserves sandbox CID lockdown with KBS & GuardianRelay permanently sealed.
     let lc2 = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
     assert_eq!(lc2.readopt_running().await.unwrap(), 2);
     assert!(lc2.cid_allocator().is_sandbox_cid(sbx_cid));
     assert!(!lc2
         .cid_allocator()
         .sandbox_kbs_allowed(sbx_cid, std::time::Instant::now()));
-    assert_eq!(lc2.guardian_route_for_cid(sbx_cid), Err("sandbox-cid"));
+    assert_eq!(
+        lc2.guardian_route_for_cid(sbx_cid),
+        Err("sandbox-cid-sealed")
+    );
 
     // Clean stop + destroy releases the sandbox DHCP reservation.
     lc2.stop(&sbx, false).await.unwrap();
     lc2.destroy(&sbx, None).await.unwrap();
     assert!(driver.sandbox_dhcp_hosts().is_empty());
     assert!(!lc2.cid_allocator().is_sandbox_cid(sbx_cid));
+}
+
+#[tokio::test]
+async fn orphan_sandbox_domain_without_snapshot_seals_sandbox_cid_on_pass2_adoption() {
+    let driver = Arc::new(MockLibvirtDriver::new());
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Seed a live sandbox domain directly in libvirt with NO on-disk `adopt/`
+    // snapshot file, exercising Pass 2 (`adopt_orphan_domains`).
+    let sbx_xml = "\
+        <domain type='kvm' id='11'>\n\
+        <name>hippius-tenant-orphan-sbx-1</name>\n\
+        <uuid>33333333-2222-4333-8444-555555555555</uuid>\n\
+        <memory unit='KiB'>2097152</memory>\n\
+        <currentMemory unit='KiB'>2097152</currentMemory>\n\
+        <vcpu placement='static'>2</vcpu>\n\
+        <devices>\n\
+        <disk type='file' device='disk'><driver name='qemu' type='raw'/>\
+        <source file='/var/lib/hippius-miner/overlay/orphan-sbx-1.img'/>\
+        <backingStore/><target dev='vda' bus='virtio'/></disk>\n\
+        <interface type='network'>\
+        <mac address='02:68:77:aa:bb:cc'/>\
+        <source network='hippius-sandbox'/>\
+        <target dev='hvs44'/><model type='virtio'/>\
+        <port isolated='yes'/></interface>\n\
+        <vsock model='virtio'><cid auto='no' address='44'/></vsock>\n\
+        </devices>\n\
+        </domain>\n";
+    driver.seed_domain_xml(
+        DomainId::new("hippius-tenant-orphan-sbx-1").unwrap(),
+        DomainState::Running,
+        sbx_xml,
+    );
+
+    // Also seed a second orphan sandbox whose XML only carries the `02:68:77:`
+    // sandbox MAC prefix to verify all three sandbox classifiers.
+    let sbx_mac_only_xml = "\
+        <domain type='kvm' id='12'>\n\
+        <name>hippius-tenant-orphan-sbx-2</name>\n\
+        <uuid>44444444-2222-4333-8444-555555555555</uuid>\n\
+        <memory unit='KiB'>2097152</memory>\n\
+        <currentMemory unit='KiB'>2097152</currentMemory>\n\
+        <vcpu placement='static'>2</vcpu>\n\
+        <devices>\n\
+        <disk type='file' device='disk'><driver name='qemu' type='raw'/>\
+        <source file='/var/lib/hippius-miner/overlay/orphan-sbx-2.img'/>\
+        <backingStore/><target dev='vda' bus='virtio'/></disk>\n\
+        <interface type='network'>\
+        <mac address='02:68:77:11:22:33'/>\
+        <source network='default'/>\
+        <model type='virtio'/></interface>\n\
+        <vsock model='virtio'><cid auto='no' address='45'/></vsock>\n\
+        </devices>\n\
+        </domain>\n";
+    driver.seed_domain_xml(
+        DomainId::new("hippius-tenant-orphan-sbx-2").unwrap(),
+        DomainState::Running,
+        sbx_mac_only_xml,
+    );
+
+    let lc = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
+    assert_eq!(lc.readopt_running().await.unwrap(), 2);
+
+    for (name, cid) in [("orphan-sbx-1", 44u32), ("orphan-sbx-2", 45u32)] {
+        let vm = VmId::new(name).unwrap();
+        assert!(lc.is_sandbox_vm(&vm), "{name} must be classified Sandbox");
+        assert!(lc.has_active_sandboxes());
+        assert!(
+            lc.cid_allocator().is_sandbox_cid(cid),
+            "{name} CID {cid} must be marked as a sandbox CID"
+        );
+        assert!(
+            !lc.cid_allocator()
+                .sandbox_kbs_allowed(cid, std::time::Instant::now()),
+            "{name} CID {cid} must have KBS access sealed fail-closed"
+        );
+        assert_eq!(
+            lc.guardian_route_for_cid(cid),
+            Err("sandbox-cid-sealed"),
+            "{name} CID {cid} must be rejected on guardian relay"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adopt_snapshot_is_written_before_create_domain_and_removed_on_pre_start_failure() {
+    struct PreCreateCheckDriver {
+        inner: Arc<MockLibvirtDriver>,
+        sidecar: PathBuf,
+        saw_sidecar_at_create: Mutex<Option<String>>,
+        fail_create: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl LibvirtDriver for PreCreateCheckDriver {
+        async fn define_domain(&self, xml: &str) -> Result<DomainId> {
+            self.inner.define_domain(xml).await
+        }
+        async fn create_domain(&self, id: &DomainId) -> Result<()> {
+            let on_disk = std::fs::read_to_string(&self.sidecar).ok();
+            *self.saw_sidecar_at_create.lock().unwrap() = on_disk;
+            if self.fail_create.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(MinerAgentError::LibvirtDriver("create"));
+            }
+            self.inner.create_domain(id).await
+        }
+        async fn destroy_domain(&self, id: &DomainId, graceful: bool) -> Result<()> {
+            self.inner.destroy_domain(id, graceful).await
+        }
+        async fn undefine_domain(&self, id: &DomainId) -> Result<()> {
+            self.inner.undefine_domain(id).await
+        }
+        async fn query_domain_state(&self, id: &DomainId) -> Result<DomainState> {
+            self.inner.query_domain_state(id).await
+        }
+        async fn list_domains(&self) -> Result<Vec<(DomainId, DomainState)>> {
+            self.inner.list_domains().await
+        }
+        async fn domain_xml(&self, id: &DomainId) -> Result<String> {
+            self.inner.domain_xml(id).await
+        }
+        async fn ensure_network_active(&self, network: &str, xml: &str) -> Result<()> {
+            self.inner.ensure_network_active(network, xml).await
+        }
+        async fn network_xml(&self, network: &str) -> Result<String> {
+            self.inner.network_xml(network).await
+        }
+        async fn network_dhcp_leases(&self, network: &str) -> Result<String> {
+            self.inner.network_dhcp_leases(network).await
+        }
+        async fn network_update_dhcp_host(
+            &self,
+            network: &str,
+            op: hippius_miner_agent::lifecycle::libvirt_driver::DhcpHostOp,
+            parent_index: usize,
+            host_xml: &str,
+        ) -> Result<()> {
+            self.inner
+                .network_update_dhcp_host(network, op, parent_index, host_xml)
+                .await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sidecar = tmp.path().join("adopt").join("sbx-pre.json");
+    let probe = Arc::new(PreCreateCheckDriver {
+        inner: Arc::new(MockLibvirtDriver::new()),
+        sidecar: sidecar.clone(),
+        saw_sidecar_at_create: Mutex::new(None),
+        fail_create: std::sync::atomic::AtomicBool::new(true),
+    });
+    let lc = CvmLifecycle::new_with_poll(
+        probe.clone(),
+        ok_digest(),
+        HostResources {
+            total_cpus: 16,
+            total_memory_mb: 65536,
+            total_disk_gb: 0,
+        },
+        Duration::from_millis(1),
+        5,
+    )
+    .skip_state_disk_provision_for_tests()
+    .with_state_disk_root(tmp.path().to_path_buf());
+
+    // 1. `create_domain` fails before any domain starts: snapshot was already
+    //    written BEFORE `create_domain`, and is removed on failure.
+    assert!(lc.launch(sandbox_net_order("sbx-pre")).await.is_err());
+    let seen_first = probe
+        .saw_sidecar_at_create
+        .lock()
+        .unwrap()
+        .take()
+        .expect("snapshot must exist BEFORE create_domain executes");
+    assert!(
+        seen_first.contains("\"is_sandbox\":true") || seen_first.contains("\"is_sandbox\": true")
+    );
+    assert!(
+        !sidecar.exists(),
+        "failed pre-start create_domain must remove the pre-persisted snapshot"
+    );
+
+    // 2. Retry succeeds: snapshot exists during `create_domain` and remains on disk.
+    probe
+        .fail_create
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    lc.launch(sandbox_net_order("sbx-pre")).await.unwrap();
+    assert!(probe.saw_sidecar_at_create.lock().unwrap().is_some());
+    assert!(sidecar.exists());
+}
+
+#[tokio::test]
+async fn net_policy_enforcer_wired_to_lifecycle_refuses_downgrade_while_sandbox_is_running() {
+    use hippius_miner_agent::netpolicy::{
+        GuestTaps, MockNft, NetPolicyEnforcer, NetPolicyStore, SmtpTap, VirshTuner, VmCaps,
+    };
+    use hippius_miner_agent::orders::{NetPolicyLocalAction, NetPolicyMode, NetPolicyOrder};
+    use std::collections::BTreeMap;
+
+    struct EmptyTaps;
+    #[async_trait]
+    impl GuestTaps for EmptyTaps {
+        async fn taps(&self, _vms: &[VmId]) -> Result<Vec<SmtpTap>> {
+            Ok(Vec::new())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let driver = Arc::new(MockLibvirtDriver::new());
+    let nft = Arc::new(MockNft::new());
+    let enforcer = Arc::new(NetPolicyEnforcer::new(
+        Arc::new(NetPolicyStore::new(tmp.path().join("net-policy"))),
+        nft.clone(),
+        Arc::new(EmptyTaps),
+        Arc::new(VmCaps::new(
+            driver.clone(),
+            Arc::new(VirshTuner::new("/nonexistent/virsh".into())),
+        )),
+    ));
+    let lc = lifecycle(driver, ok_digest())
+        .with_state_disk_root(tmp.path().to_path_buf())
+        .with_net_policy_gate(Arc::clone(&enforcer));
+
+    let make_order = |rev: u64, ver: u32, action: NetPolicyLocalAction| NetPolicyOrder {
+        revision: rev,
+        not_after_unix: 1_770_003_600,
+        policy_version: ver,
+        region: "FR".into(),
+        mode: NetPolicyMode::Local,
+        enforce: false,
+        local_action: action,
+        uplink_hint: Some("eth0".into()),
+        infra: Vec::new(),
+        region_miners: Vec::new(),
+        nb_control: Vec::new(),
+        dns_limit_pps: 20,
+        smtp_allowed_vms: Vec::new(),
+        blocked_ipv4: Vec::new(),
+        vm_caps: BTreeMap::new(),
+    };
+
+    // Load v2 Drop policy, then launch a sandbox VM.
+    enforcer
+        .accept(make_order(1, 2, NetPolicyLocalAction::Drop), 1_770_000_000)
+        .await
+        .unwrap();
+    let sbx = lc.launch(sandbox_net_order("sbx-live-np")).await.unwrap();
+    assert!(lc.has_active_sandboxes());
+
+    // While the sandbox runs, downgrading to Count or v1 is refused.
+    assert_eq!(
+        enforcer
+            .accept(make_order(2, 2, NetPolicyLocalAction::Count), 1_770_000_000)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "net-policy-unsupported/sandbox-active-downgrade"
+    );
+    assert_eq!(
+        enforcer
+            .accept(make_order(2, 1, NetPolicyLocalAction::Drop), 1_770_000_000)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "net-policy-unsupported/sandbox-active-downgrade"
+    );
+
+    // Stop the sandbox: downgrade is now accepted.
+    lc.stop(&sbx, false).await.unwrap();
+    assert!(!lc.has_active_sandboxes());
+    enforcer
+        .accept(make_order(2, 2, NetPolicyLocalAction::Count), 1_770_000_000)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn inflight_sandbox_launch_blocks_concurrent_net_policy_downgrade_before_handle_insert() {
+    use hippius_miner_agent::netpolicy::{
+        GuestTaps, MockNft, NetPolicyEnforcer, NetPolicyStore, SmtpTap, VirshTuner, VmCaps,
+    };
+    use hippius_miner_agent::orders::{NetPolicyLocalAction, NetPolicyMode, NetPolicyOrder};
+    use std::collections::BTreeMap;
+
+    struct EmptyTaps;
+    #[async_trait]
+    impl GuestTaps for EmptyTaps {
+        async fn taps(&self, _vms: &[VmId]) -> Result<Vec<SmtpTap>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct PauseDuringStaleReclaimDriver {
+        inner: Arc<MockLibvirtDriver>,
+        pause_destroy: std::sync::atomic::AtomicBool,
+        reached_destroy: Arc<tokio::sync::Notify>,
+        release_destroy: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl LibvirtDriver for PauseDuringStaleReclaimDriver {
+        async fn define_domain(&self, xml: &str) -> Result<DomainId> {
+            self.inner.define_domain(xml).await
+        }
+        async fn create_domain(&self, id: &DomainId) -> Result<()> {
+            self.inner.create_domain(id).await
+        }
+        async fn destroy_domain(&self, id: &DomainId, graceful: bool) -> Result<()> {
+            if self
+                .pause_destroy
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.reached_destroy.notify_one();
+                self.release_destroy.notified().await;
+            }
+            self.inner.destroy_domain(id, graceful).await
+        }
+        async fn undefine_domain(&self, id: &DomainId) -> Result<()> {
+            self.inner.undefine_domain(id).await
+        }
+        async fn query_domain_state(&self, id: &DomainId) -> Result<DomainState> {
+            self.inner.query_domain_state(id).await
+        }
+        async fn list_domains(&self) -> Result<Vec<(DomainId, DomainState)>> {
+            self.inner.list_domains().await
+        }
+        async fn domain_xml(&self, id: &DomainId) -> Result<String> {
+            self.inner.domain_xml(id).await
+        }
+        async fn ensure_network_active(&self, network: &str, xml: &str) -> Result<()> {
+            self.inner.ensure_network_active(network, xml).await
+        }
+        async fn network_xml(&self, network: &str) -> Result<String> {
+            self.inner.network_xml(network).await
+        }
+        async fn network_dhcp_leases(&self, network: &str) -> Result<String> {
+            self.inner.network_dhcp_leases(network).await
+        }
+        async fn network_update_dhcp_host(
+            &self,
+            network: &str,
+            op: hippius_miner_agent::lifecycle::libvirt_driver::DhcpHostOp,
+            parent_index: usize,
+            host_xml: &str,
+        ) -> Result<()> {
+            self.inner
+                .network_update_dhcp_host(network, op, parent_index, host_xml)
+                .await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let inner = Arc::new(MockLibvirtDriver::new());
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let driver = Arc::new(PauseDuringStaleReclaimDriver {
+        inner: inner.clone(),
+        pause_destroy: std::sync::atomic::AtomicBool::new(false),
+        reached_destroy: reached.clone(),
+        release_destroy: release.clone(),
+    });
+    let nft = Arc::new(MockNft::new());
+    let enforcer = Arc::new(NetPolicyEnforcer::new(
+        Arc::new(NetPolicyStore::new(tmp.path().join("net-policy"))),
+        nft,
+        Arc::new(EmptyTaps),
+        Arc::new(VmCaps::new(
+            inner.clone(),
+            Arc::new(VirshTuner::new("/nonexistent/virsh".into())),
+        )),
+    ));
+    let lc = Arc::new(
+        CvmLifecycle::new_with_poll(
+            driver.clone(),
+            ok_digest(),
+            HostResources {
+                total_cpus: 16,
+                total_memory_mb: 65536,
+                total_disk_gb: 0,
+            },
+            Duration::from_millis(1),
+            5,
+        )
+        .skip_state_disk_provision_for_tests()
+        .with_state_disk_root(tmp.path().to_path_buf())
+        .with_net_policy_gate(Arc::clone(&enforcer)),
+    );
+
+    let make_order = |rev: u64, ver: u32, action: NetPolicyLocalAction| NetPolicyOrder {
+        revision: rev,
+        not_after_unix: 1_770_003_600,
+        policy_version: ver,
+        region: "FR".into(),
+        mode: NetPolicyMode::Local,
+        enforce: false,
+        local_action: action,
+        uplink_hint: Some("eth0".into()),
+        infra: Vec::new(),
+        region_miners: Vec::new(),
+        nb_control: Vec::new(),
+        dns_limit_pps: 20,
+        smtp_allowed_vms: Vec::new(),
+        blocked_ipv4: Vec::new(),
+        vm_caps: BTreeMap::new(),
+    };
+
+    enforcer
+        .accept(make_order(1, 2, NetPolicyLocalAction::Drop), 1_770_000_000)
+        .await
+        .unwrap();
+
+    // Seed a stale plain-Tenant handle (`is_sandbox == false`) that went ShutOff
+    // out-of-band, so the incoming sandbox launch pauses inside
+    // `teardown_failed_launch` AFTER Phase 1 removed the old handle and BEFORE
+    // the new `DomainProfile::Sandbox` handle is inserted (`tracked_count == 0`).
+    lc.launch(order("sbx-race")).await.unwrap();
+    inner.force_all_to_state(DomainState::ShutOff).unwrap();
+    driver
+        .pause_destroy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let lc_launch = Arc::clone(&lc);
+    let launch_task =
+        tokio::spawn(async move { lc_launch.launch(sandbox_net_order("sbx-race")).await });
+    reached.notified().await;
+
+    // Handle map is completely empty right now, yet the in-flight sandbox guard
+    // reports an active sandbox and blocks a concurrent downgrade to Count.
+    assert_eq!(lc.tracked_count().unwrap(), 0);
+    assert!(lc.has_active_sandboxes());
+    assert_eq!(
+        enforcer
+            .accept(make_order(2, 2, NetPolicyLocalAction::Count), 1_770_000_000)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "net-policy-unsupported/sandbox-active-downgrade"
+    );
+
+    release.notify_one();
+    let vm = launch_task.await.unwrap().unwrap();
+    assert!(lc.is_sandbox_vm(&vm));
+
+    // Stop the sandbox, apply Count, and verify the converse direction refuses a
+    // new sandbox launch while releasing the in-flight guard cleanly on error.
+    lc.stop(&vm, false).await.unwrap();
+    assert!(!lc.has_active_sandboxes());
+    enforcer
+        .accept(make_order(2, 2, NetPolicyLocalAction::Count), 1_770_000_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        lc.launch(sandbox_net_order("sbx-under-count"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "net-policy-not-loaded"
+    );
+    assert!(!lc.has_active_sandboxes());
+}
+
+#[tokio::test]
+async fn xml_derived_sandbox_profile_is_persisted_across_later_dumpxml_failure() {
+    struct FailDumpxmlDriver {
+        inner: Arc<MockLibvirtDriver>,
+    }
+
+    #[async_trait]
+    impl LibvirtDriver for FailDumpxmlDriver {
+        async fn define_domain(&self, xml: &str) -> Result<DomainId> {
+            self.inner.define_domain(xml).await
+        }
+        async fn create_domain(&self, id: &DomainId) -> Result<()> {
+            self.inner.create_domain(id).await
+        }
+        async fn destroy_domain(&self, id: &DomainId, graceful: bool) -> Result<()> {
+            self.inner.destroy_domain(id, graceful).await
+        }
+        async fn undefine_domain(&self, id: &DomainId) -> Result<()> {
+            self.inner.undefine_domain(id).await
+        }
+        async fn query_domain_state(&self, id: &DomainId) -> Result<DomainState> {
+            self.inner.query_domain_state(id).await
+        }
+        async fn list_domains(&self) -> Result<Vec<(DomainId, DomainState)>> {
+            self.inner.list_domains().await
+        }
+        async fn domain_xml(&self, _id: &DomainId) -> Result<String> {
+            Err(MinerAgentError::LibvirtDriver("dumpxml"))
+        }
+    }
+
+    let driver = Arc::new(MockLibvirtDriver::new());
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Case A (Pass 1): sidecar on disk omitted `is_sandbox` (defaults false =>
+    // Tenant), while live XML is on `hippius-sandbox` (CID 51).
+    let sbx_xml_a = "\
+        <domain type='kvm' id='21'>\n\
+        <name>hippius-tenant-sbx-upgrade-a</name>\n\
+        <uuid>11111111-2222-4333-8444-555555555555</uuid>\n\
+        <memory unit='KiB'>2097152</memory>\n\
+        <currentMemory unit='KiB'>2097152</currentMemory>\n\
+        <vcpu placement='static'>2</vcpu>\n\
+        <devices>\n\
+        <disk type='file' device='disk'><driver name='qemu' type='raw'/>\
+        <source file='/var/lib/hippius-miner/overlay/sbx-upgrade-a.img'/>\
+        <backingStore/><target dev='vda' bus='virtio'/></disk>\n\
+        <interface type='network'>\
+        <mac address='02:68:77:aa:bb:01'/>\
+        <source network='hippius-sandbox'/>\
+        <target dev='hvs51'/><model type='virtio'/>\
+        <port isolated='yes'/></interface>\n\
+        <vsock model='virtio'><cid auto='no' address='51'/></vsock>\n\
+        </devices>\n\
+        </domain>\n";
+    driver.seed_domain_xml(
+        DomainId::new("hippius-tenant-sbx-upgrade-a").unwrap(),
+        DomainState::Running,
+        sbx_xml_a,
+    );
+    write_sidecar(
+        tmp.path(),
+        "sbx-upgrade-a",
+        2,
+        2048,
+        51,
+        "/var/lib/hippius-miner/overlay/sbx-upgrade-a.img",
+    );
+
+    // Case B (Pass 2): orphan sandbox domain in libvirt with NO sidecar at all (CID 52).
+    let sbx_xml_b = "\
+        <domain type='kvm' id='22'>\n\
+        <name>hippius-tenant-sbx-orphan-b</name>\n\
+        <uuid>55555555-2222-4333-8444-555555555555</uuid>\n\
+        <memory unit='KiB'>2097152</memory>\n\
+        <currentMemory unit='KiB'>2097152</currentMemory>\n\
+        <vcpu placement='static'>2</vcpu>\n\
+        <devices>\n\
+        <disk type='file' device='disk'><driver name='qemu' type='raw'/>\
+        <source file='/var/lib/hippius-miner/overlay/sbx-orphan-b.img'/>\
+        <backingStore/><target dev='vda' bus='virtio'/></disk>\n\
+        <interface type='network'>\
+        <mac address='02:68:77:aa:bb:02'/>\
+        <source network='hippius-sandbox'/>\
+        <target dev='hvs52'/><model type='virtio'/>\
+        <port isolated='yes'/></interface>\n\
+        <vsock model='virtio'><cid auto='no' address='52'/></vsock>\n\
+        </devices>\n\
+        </domain>\n";
+    driver.seed_domain_xml(
+        DomainId::new("hippius-tenant-sbx-orphan-b").unwrap(),
+        DomainState::Running,
+        sbx_xml_b,
+    );
+
+    // First restart (`dumpxml` working): upgrades A's snapshot and writes B's snapshot.
+    let lc1 = lifecycle(driver.clone(), ok_digest()).with_state_disk_root(tmp.path().to_path_buf());
+    assert_eq!(lc1.readopt_running().await.unwrap(), 2);
+    for name in ["sbx-upgrade-a", "sbx-orphan-b"] {
+        let on_disk =
+            std::fs::read_to_string(tmp.path().join("adopt").join(format!("{name}.json"))).unwrap();
+        assert!(
+            on_disk.contains("\"is_sandbox\":true") || on_disk.contains("\"is_sandbox\": true"),
+            "{name} sidecar must persist is_sandbox=true: {on_disk}"
+        );
+    }
+
+    // Second restart (`dumpxml` failing transiently): BOTH domains still re-adopt
+    // from disk as `DomainProfile::Sandbox` with their CIDs sealed fail-closed.
+    let lc2 = CvmLifecycle::new_with_poll(
+        Arc::new(FailDumpxmlDriver {
+            inner: driver.clone(),
+        }),
+        ok_digest(),
+        HostResources {
+            total_cpus: 16,
+            total_memory_mb: 65536,
+            total_disk_gb: 0,
+        },
+        Duration::from_millis(1),
+        5,
+    )
+    .skip_state_disk_provision_for_tests()
+    .with_state_disk_root(tmp.path().to_path_buf());
+    assert_eq!(lc2.readopt_running().await.unwrap(), 2);
+
+    for (name, cid) in [("sbx-upgrade-a", 51u32), ("sbx-orphan-b", 52u32)] {
+        let vm = VmId::new(name).unwrap();
+        assert!(
+            lc2.is_sandbox_vm(&vm),
+            "{name} must stay Sandbox even when dumpxml fails"
+        );
+        assert!(lc2.cid_allocator().is_sandbox_cid(cid));
+        assert!(!lc2
+            .cid_allocator()
+            .sandbox_kbs_allowed(cid, std::time::Instant::now()));
+    }
 }
 
 #[tokio::test]

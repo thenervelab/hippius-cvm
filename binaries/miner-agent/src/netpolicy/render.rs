@@ -63,6 +63,14 @@ pub const DNS_LIMIT_KBYTES: u32 = 16;
 pub const SSH_SYN_LIMIT_PER_MIN: u32 = 30;
 /// Per-tap outbound SSH SYN burst, packets.
 pub const SSH_SYN_BURST: u32 = 15;
+/// Per-sandbox-tap DHCP request rate budget, packets/minute.
+pub const SANDBOX_DHCP_LIMIT_PER_MIN: u32 = 30;
+/// Per-sandbox-tap DHCP request burst, packets.
+pub const SANDBOX_DHCP_BURST: u32 = 15;
+/// Per-sandbox-IP new-conntrack rate budget, connections/minute.
+pub const SANDBOX_NEW_CT_LIMIT_PER_MIN: u32 = 1200;
+/// Per-sandbox-IP new-conntrack burst, packets.
+pub const SANDBOX_NEW_CT_BURST: u32 = 600;
 /// Complete canonical non-public IPv4 blocks never routable out the
 /// miner's uplink from a guest (`guest-private-egress`), matching
 /// `vali`'s `_NOT_PUBLIC` (`224.0.0.0/3` covers `224/4` + `240/4`).
@@ -186,6 +194,12 @@ pub fn render(
         line(format!("\t\telements = {{ {} }}", blocked_v4.join(", ")));
     }
     line("\t}".into());
+    line("\tset sandbox_new_ct {".into());
+    line("\t\ttype ipv4_addr".into());
+    line("\t\tsize 4096".into());
+    line("\t\tflags dynamic,timeout".into());
+    line("\t\ttimeout 1m".into());
+    line("\t}".into());
     line("\tchain forward {".into());
     line("\t\ttype filter hook forward priority filter - 10; policy accept;".into());
     line(format!(
@@ -199,6 +213,12 @@ pub fn render(
     ));
     line(format!(
         "\t\tiifname {bridges} oifname \"{uplink}\" ip daddr @{BLOCKED_V4_SET} counter{verdict} comment \"guest-hippius-infra\""
+    ));
+    line(format!(
+        "\t\tiifname \"{sbx_br}\" ip daddr != {sbx_addr} meta l4proto {{ tcp, udp }} th dport 53 counter{verdict} comment \"sandbox-direct-dns\""
+    ));
+    line(format!(
+        "\t\tiifname \"{sbx_br}\" ct state new update @sandbox_new_ct {{ ip saddr limit rate over {SANDBOX_NEW_CT_LIMIT_PER_MIN}/minute burst {SANDBOX_NEW_CT_BURST} packets }} counter{verdict} comment \"sandbox-ct-rate\""
     ));
     line("\t}".into());
     line("\tchain input {".into());
@@ -231,7 +251,7 @@ pub fn render(
         line(format!("\t\telements = {{ {} }}", elements.join(", ")));
     }
     line("\t}".into());
-    for meter in ["dns_pps", "dns_bytes", "ssh_syn_rate"] {
+    for meter in ["dns_pps", "dns_bytes", "ssh_syn_rate", "sandbox_dhcp"] {
         line(format!("\tset {meter} {{"));
         line("\t\ttype ifname".into());
         line("\t\tsize 4096".into());
@@ -243,6 +263,9 @@ pub fn render(
     line("\t\ttype filter hook prerouting priority filter - 10; policy accept;".into());
     line(format!(
         "\t\tiifname \"hvs*\" arp saddr ip {sbx_addr} counter{verdict} comment \"sandbox-arp-gw-spoof\""
+    ));
+    line(format!(
+        "\t\tiifname \"hvs*\" udp dport 67 update @sandbox_dhcp {{ iifname limit rate over {SANDBOX_DHCP_LIMIT_PER_MIN}/minute burst {SANDBOX_DHCP_BURST} packets }} counter{verdict} comment \"sandbox-dhcp-rate\""
     ));
     for pattern in GUEST_TAP_PATTERNS {
         line(format!("\t\tiifname \"{pattern}\" jump guest"));
@@ -342,8 +365,8 @@ mod tests {
         let mut p = policy(1);
         p.local_action = NetPolicyLocalAction::Drop;
         let dropping = render(&p, SHA, "eth0", &[]).unwrap();
-        assert_eq!(dropping.matches("counter drop").count(), 13, "{dropping}");
-        assert_eq!(count.matches("counter").count(), 13);
+        assert_eq!(dropping.matches("counter drop").count(), 16, "{dropping}");
+        assert_eq!(count.matches("counter").count(), 16);
     }
 
     #[test]
@@ -413,6 +436,29 @@ mod tests {
             text.contains(
                 "tcp dport 22 tcp flags syn / syn,ack update @ssh_syn_rate { iifname limit rate \
                  over 30/minute burst 15 packets } counter drop comment \"guest-ssh-scan\""
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "iifname \"virbr-sbx\" ip daddr != 192.168.123.1 meta l4proto { tcp, udp } \
+                 th dport 53 counter drop comment \"sandbox-direct-dns\""
+            ),
+            "{text}"
+        );
+        assert!(text.contains("set sandbox_new_ct {"), "{text}");
+        assert!(
+            text.contains(
+                "iifname \"virbr-sbx\" ct state new update @sandbox_new_ct { ip saddr limit rate \
+                 over 1200/minute burst 600 packets } counter drop comment \"sandbox-ct-rate\""
+            ),
+            "{text}"
+        );
+        assert!(text.contains("set sandbox_dhcp {"), "{text}");
+        assert!(
+            text.contains(
+                "iifname \"hvs*\" udp dport 67 update @sandbox_dhcp { iifname limit rate over \
+                 30/minute burst 15 packets } counter drop comment \"sandbox-dhcp-rate\""
             ),
             "{text}"
         );

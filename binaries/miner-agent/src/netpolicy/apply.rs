@@ -54,7 +54,7 @@ use super::render::{self, SmtpTap, BRIDGE_TABLE, INET_TABLE};
 use super::store::{write_durable, AppliedNetPolicy, NetPolicyStore};
 use crate::error::{MinerAgentError, Result};
 use crate::lifecycle::{DomainId, DomainState, LibvirtDriver, VmId};
-use crate::orders::types::NetPolicyOrder;
+use crate::orders::types::{NetPolicyLocalAction, NetPolicyMode, NetPolicyOrder};
 
 /// The ruleset last loaded, in the policy directory.
 pub const RULESET_FILE: &str = "ruleset.nft";
@@ -315,6 +315,22 @@ struct Loaded {
     snapshot: Option<String>,
 }
 
+/// Callback reporting whether any `DomainProfile::Sandbox` VM is currently
+/// active on the host.
+type ActiveSandboxCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Whether `order` would weaken the v2 drop enforcement required while
+/// confidential sandboxes are active on the host.
+fn order_downgrades_sandbox_enforcement(order: &NetPolicyOrder) -> bool {
+    if order.policy_version < 2 {
+        return true;
+    }
+    match order.mode {
+        NetPolicyMode::Local => order.local_action != NetPolicyLocalAction::Drop,
+        NetPolicyMode::Edge => !order.enforce,
+    }
+}
+
 /// Applies the persisted policy and keeps it applied (see the module
 /// docs).
 pub struct NetPolicyEnforcer {
@@ -328,6 +344,15 @@ pub struct NetPolicyEnforcer {
     /// Content hash of the policy whose rules this process loaded, for
     /// the synchronous launch latch.
     loaded_sha: Mutex<Option<String>>,
+    /// Optional probe wired by [`crate::lifecycle::CvmLifecycle`] so a
+    /// `net-policy` order cannot downgrade `local_action` to `Count` (or
+    /// `policy_version < 2`) while active sandbox VMs are running.
+    active_sandboxes: Mutex<Option<ActiveSandboxCheck>>,
+    /// Serialises [`Self::check_sandbox_launch`] against the active-sandbox
+    /// check + [`NetPolicyStore::accept`] write in [`Self::accept`], closing
+    /// the preemption window between checking `has_active_sandboxes()` and
+    /// persisting a downgraded policy.
+    sandbox_gate: Mutex<()>,
 }
 
 impl NetPolicyEnforcer {
@@ -345,6 +370,8 @@ impl NetPolicyEnforcer {
             route_table: PathBuf::from(PROC_NET_ROUTE),
             loaded: tokio::sync::Mutex::new(None),
             loaded_sha: Mutex::new(None),
+            active_sandboxes: Mutex::new(None),
+            sandbox_gate: Mutex::new(()),
         }
     }
 
@@ -353,6 +380,31 @@ impl NetPolicyEnforcer {
     pub fn with_route_table(mut self, path: impl Into<PathBuf>) -> Self {
         self.route_table = path.into();
         self
+    }
+
+    /// Attach a probe reporting whether any `DomainProfile::Sandbox` VM is
+    /// currently active on this host.
+    pub fn with_active_sandbox_check(
+        self,
+        check: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.set_active_sandbox_check(check);
+        self
+    }
+
+    /// Install or replace the active-sandbox probe after construction.
+    pub fn set_active_sandbox_check(&self, check: impl Fn() -> bool + Send + Sync + 'static) {
+        if let Ok(mut slot) = self.active_sandboxes.lock() {
+            *slot = Some(Arc::new(check));
+        }
+    }
+
+    fn has_active_sandboxes(&self) -> bool {
+        match self.active_sandboxes.lock() {
+            Ok(slot) => slot.as_ref().is_some_and(|check| check()),
+            // Fail-closed if the lock was poisoned.
+            Err(_) => true,
+        }
     }
 
     pub fn store(&self) -> &NetPolicyStore {
@@ -364,7 +416,18 @@ impl NetPolicyEnforcer {
     pub async fn accept(&self, order: NetPolicyOrder, now: u64) -> Result<String> {
         render::check_supported(&order)?;
         let mut loaded = self.loaded.lock().await;
-        let applied = self.store.accept(order, now)?;
+        let applied = {
+            let _gate = self
+                .sandbox_gate
+                .lock()
+                .map_err(|_| MinerAgentError::NetPolicyStore("lock"))?;
+            if order_downgrades_sandbox_enforcement(&order) && self.has_active_sandboxes() {
+                return Err(MinerAgentError::NetPolicyUnsupported(
+                    "sandbox-active-downgrade",
+                ));
+            }
+            self.store.accept(order, now)?
+        };
         self.install(&mut loaded, &applied).await?;
         Ok(applied.ack())
     }
@@ -408,6 +471,10 @@ impl NetPolicyEnforcer {
     /// reboot or `nft` error left rules unloaded, refuses fail-closed with
     /// [`MinerAgentError::NetPolicyNotLoaded`].
     pub fn check_sandbox_launch(&self) -> Result<()> {
+        let _gate = self
+            .sandbox_gate
+            .lock()
+            .map_err(|_| MinerAgentError::NetPolicyStore("lock"))?;
         let Some(stored) = self.store.current()? else {
             return Err(MinerAgentError::NetPolicyNotLoaded);
         };
@@ -490,6 +557,11 @@ impl NetPolicyEnforcer {
     ) -> Result<bool> {
         let order = applied.order()?;
         render::check_supported(&order)?;
+        if order_downgrades_sandbox_enforcement(&order) && self.has_active_sandboxes() {
+            return Err(MinerAgentError::NetPolicyUnsupported(
+                "sandbox-active-downgrade",
+            ));
+        }
         let reloaded = self.load_rules(loaded, applied, &order).await?;
         let tuned = self.caps.apply(&order.vm_caps).await?;
         Ok(reloaded || tuned > 0)
@@ -1199,5 +1271,75 @@ mod tests {
         );
         restarted.reconcile().await.unwrap();
         restarted.check_sandbox_launch().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_downgrade_to_count_or_v1_while_active_sandboxes_run() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fx = Fixture::new();
+        let active_sbx = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&active_sbx);
+        let enforcer = fx
+            .enforcer()
+            .with_active_sandbox_check(move || flag.load(Ordering::SeqCst));
+
+        let mut v2_drop = policy(2);
+        v2_drop.policy_version = 2;
+        v2_drop.local_action = NetPolicyLocalAction::Drop;
+        enforcer.accept(v2_drop.clone(), NOW).await.unwrap();
+        let drop_rules = fx.nft.live().unwrap();
+        assert!(drop_rules.contains("counter drop"));
+
+        // Sandbox now active: downgrading to Count or v1 is refused BEFORE
+        // touching the persisted store or reloading nft.
+        active_sbx.store(true, Ordering::SeqCst);
+
+        let mut to_count = v2_drop.clone();
+        to_count.revision = 3;
+        to_count.local_action = NetPolicyLocalAction::Count;
+        assert_eq!(
+            enforcer
+                .accept(to_count, NOW)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "net-policy-unsupported/sandbox-active-downgrade"
+        );
+
+        let mut to_v1 = v2_drop.clone();
+        to_v1.revision = 3;
+        to_v1.policy_version = 1;
+        assert_eq!(
+            enforcer.accept(to_v1, NOW).await.unwrap_err().to_string(),
+            "net-policy-unsupported/sandbox-active-downgrade"
+        );
+
+        // Persisted revision is still 2 (v2 + drop) and nft still holds drop rules.
+        assert_eq!(
+            enforcer
+                .store()
+                .current()
+                .unwrap()
+                .unwrap()
+                .order()
+                .unwrap()
+                .revision,
+            2
+        );
+        assert_eq!(fx.nft.live().as_deref(), Some(drop_rules.as_str()));
+
+        // Updating a v2 drop policy (e.g. adding blocked_ipv4) while sandboxes run succeeds.
+        let mut v2_update = v2_drop;
+        v2_update.revision = 3;
+        v2_update.blocked_ipv4 = vec!["1.1.1.1".into()];
+        enforcer.accept(v2_update, NOW).await.unwrap();
+
+        // Once all sandboxes stop, rolling back to Count is allowed again.
+        active_sbx.store(false, Ordering::SeqCst);
+        let mut count_after = policy(4);
+        count_after.local_action = NetPolicyLocalAction::Count;
+        enforcer.accept(count_after, NOW).await.unwrap();
+        assert!(!fx.nft.live().unwrap().contains("counter drop"));
     }
 }

@@ -684,6 +684,21 @@ async fn handle_stopped(vm_id: &VmId, domain_name: &str, ctx: &WatchCtx<'_>) {
     if !lifecycle.is_tracked_running(vm_id) {
         return;
     }
+    // Single-use sandbox VMs (`DomainProfile::Sandbox`) NEVER restart locally:
+    // their KBS release path is permanently sealed after boot, so a local
+    // `virsh start` would only loop 3x into a sealed `:19266`. Always settle
+    // a sandbox shutdown/poweroff as terminal `OnGuestPoweroff::Stop`.
+    if lifecycle.is_sandbox_vm(vm_id) {
+        settle_single_use_sandbox_stop(
+            vm_id,
+            domain_name,
+            lifecycle,
+            control.as_ref(),
+            clock.as_ref(),
+        )
+        .await;
+        return;
+    }
     // The tenant's guest-poweroff policy. `restart` (or a record the agent
     // cannot read — logged) takes the historic path below unchanged.
     let policy = lifecycle.power_policy(vm_id).unwrap_or_else(|err| {
@@ -873,6 +888,47 @@ async fn start_domain(vm_id: &VmId, domain_name: &str, control: &dyn DomainContr
         Err(class) => {
             eprintln!(
                 "hippius-miner-agent: reboot-watcher: vm={} virsh start failed: {class}",
+                vm_id.as_str()
+            );
+        }
+    }
+}
+
+/// Settle a `DomainProfile::Sandbox` VM that stopped on its own as a terminal
+/// stop (`stop_reason=guest-poweroff`), never calling `virsh start`.
+async fn settle_single_use_sandbox_stop(
+    vm_id: &VmId,
+    domain_name: &str,
+    lifecycle: &Arc<CvmLifecycle>,
+    control: &dyn DomainControl,
+    clock: &(dyn Fn() -> u64 + Send + Sync),
+) {
+    lifecycle.cancel_ticket_push(vm_id);
+    if !wait_for_shut_off(domain_name, control).await {
+        eprintln!(
+            "hippius-miner-agent: reboot-watcher: sandbox vm={} domstate-poll-timeout \
+             (never restarting single-use sandbox)",
+            vm_id.as_str()
+        );
+        return;
+    }
+    let _evidence = lifecycle.guest_runs().take(vm_id);
+    if !lifecycle.is_tracked_running(vm_id) {
+        return;
+    }
+    let now = clock();
+    match lifecycle.settle_guest_poweroff(vm_id, now).await {
+        Ok(()) => {
+            eprintln!(
+                "hippius-miner-agent: reboot-watcher: sandbox vm={} event=Stopped → \
+                 settled terminal stop (single-use sandbox, never restarted)",
+                vm_id.as_str()
+            );
+        }
+        Err(err) => {
+            eprintln!(
+                "hippius-miner-agent: reboot-watcher: sandbox vm={} terminal stop settle \
+                 failed ({err}) — leaving shut off without restart",
                 vm_id.as_str()
             );
         }
@@ -2392,6 +2448,63 @@ exec sleep 30
             rig.stopped("orphan-stop", "Shutdown").await;
             assert_eq!(rig.starts(), 0);
             assert!(rig.lc.stopped_by_guest(&vm_stop));
+        }
+
+        #[tokio::test]
+        async fn single_use_sandbox_poweroff_settles_terminal_stop_without_local_restart() {
+            use crate::orders::NetSpec;
+
+            let rig = Rig::new();
+            rig.set_now(ISSUE_T0);
+
+            // Launch a sandbox WITHOUT `:5000` `guest_up` (sandboxes are dropped
+            // on `:5000`) and even without explicit `on_guest_poweroff` in the
+            // order: `DomainProfile::Sandbox` must still pin `Stop` and settle
+            // terminal stop on the first poweroff, never restarting 3x.
+            let mut sbx_order = order("sbx-poff-1");
+            sbx_order.on_guest_poweroff = None;
+            sbx_order.net = Some(NetSpec {
+                cap_mbps: Some(50),
+                isolate: true,
+                sandbox_bridge: true,
+            });
+            let vm = rig.lc.launch(sbx_order).await.unwrap();
+            assert!(rig.lc.is_sandbox_vm(&vm));
+            assert_eq!(rig.lc.power_policy(&vm).unwrap(), OnGuestPoweroff::Stop);
+
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-sbx-poff-1': Started Booted")
+                .await;
+            rig.qmp("sbx-poff-1", POWEROFF);
+            rig.stopped("sbx-poff-1", "Shutdown").await;
+
+            assert_eq!(
+                rig.starts(),
+                0,
+                "single-use sandbox must never locally virsh start"
+            );
+            assert!(rig.lc.stopped_by_guest(&vm));
+            assert!(!rig.lc.is_tracked_running(&vm));
+            assert!(rig.lc.cid_allocator().cid_for_vm(&vm).unwrap().is_none());
+
+            // A second sandbox that resets/crashes also settles terminal stop
+            // without burning 3 local restart attempts into a sealed `:19266`.
+            let mut sbx_reset = order("sbx-reset-1");
+            sbx_reset.net = Some(NetSpec {
+                cap_mbps: Some(50),
+                isolate: true,
+                sandbox_bridge: true,
+            });
+            let vm2 = rig.lc.launch(sbx_reset).await.unwrap();
+            let cid2 = rig.lc.cid_allocator().cid_for_vm(&vm2).unwrap().unwrap();
+            rig.event("event 'lifecycle' for domain 'hippius-tenant-sbx-reset-1': Started Booted")
+                .await;
+            rig.lc.note_guest_up_by_cid(cid2);
+            rig.qmp("sbx-reset-1", REBOOT);
+            rig.stopped("sbx-reset-1", "Shutdown").await;
+
+            assert_eq!(rig.starts(), 0);
+            assert!(rig.lc.stopped_by_guest(&vm2));
+            assert!(!rig.lc.is_tracked_running(&vm2));
         }
     }
 }

@@ -8,12 +8,20 @@ table inet hippius_guest {
 		flags interval
 		elements = { 1.1.1.1, 8.8.4.4/31, 9.9.9.0/24 }
 	}
+	set sandbox_new_ct {
+		type ipv4_addr
+		size 4096
+		flags dynamic,timeout
+		timeout 1m
+	}
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
 		iifname { "virbr0", "virbr-sbx" } meta nfproto ipv6 counter drop comment "guest-ipv6"
 		iifname { "virbr0", "virbr-sbx" } oifname != "enp1s0f0" counter drop comment "guest-not-uplink"
 		iifname { "virbr0", "virbr-sbx" } oifname "enp1s0f0" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } counter drop comment "guest-private-egress"
 		iifname { "virbr0", "virbr-sbx" } oifname "enp1s0f0" ip daddr @blocked_v4 counter drop comment "guest-hippius-infra"
+		iifname "virbr-sbx" ip daddr != 192.168.123.1 meta l4proto { tcp, udp } th dport 53 counter drop comment "sandbox-direct-dns"
+		iifname "virbr-sbx" ct state new update @sandbox_new_ct { ip saddr limit rate over 1200/minute burst 600 packets } counter drop comment "sandbox-ct-rate"
 	}
 	chain input {
 		type filter hook input priority filter - 10; policy accept;
@@ -51,9 +59,16 @@ table bridge hippius_guest_br {
 		flags dynamic,timeout
 		timeout 1m
 	}
+	set sandbox_dhcp {
+		type ifname
+		size 4096
+		flags dynamic,timeout
+		timeout 1m
+	}
 	chain prerouting {
 		type filter hook prerouting priority filter - 10; policy accept;
 		iifname "hvs*" arp saddr ip 192.168.123.1 counter drop comment "sandbox-arp-gw-spoof"
+		iifname "hvs*" udp dport 67 update @sandbox_dhcp { iifname limit rate over 30/minute burst 15 packets } counter drop comment "sandbox-dhcp-rate"
 		iifname "vnet*" jump guest
 		iifname "hvt*" jump guest
 		iifname "hvs*" jump guest
