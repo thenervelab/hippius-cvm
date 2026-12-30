@@ -31,6 +31,9 @@
 # inserts its rules ahead of libvirt's chain in the INPUT path; tenant
 # CVM traffic on virbr0 stays handled by libvirt as before.
 
+- name: Install and load early-boot host Netfilter CVE guard (CVE-2026-157642, CVE-2026-157840)
+  ansible.builtin.import_tasks: host-cve-fw.yml
+
 - name: Install UFW
   ansible.builtin.apt:
     name: ufw

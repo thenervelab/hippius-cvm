@@ -1,8 +1,21 @@
 ---
+# Pinned directly to immutable 40-hex GitHub commit SHAs (with `--no-deps` so
+# `ansible-galaxy` never contacts `galaxy.ansible.com` — hardened following the
+# Dec 2026 Ansible Galaxy supply-chain compromise):
+#   - ansible.posix 1.5.4      -> f48515aad3f253fd7f8a2830b42b0bd0fa6cd727
+#   - community.general 9.5.0  -> 8c45cba53c89c30285b50318532cf0f2c5ad6cfa
+#   - ansible.netcommon v7.1.0 -> d2c5fd091888e4679794c68d325daa1449f7efac (transitive dep of ansible.utils)
+#   - ansible.utils v5.1.2     -> e213ad9a3c869068e32a602f20ae2454bbae5ff2
 collections:
-  - name: ansible.posix
-    version: 1.5.4
-  - name: community.general
-    version: 9.5.0
-  - name: ansible.utils
-    version: 5.1.2
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: f48515aad3f253fd7f8a2830b42b0bd0fa6cd727
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: 8c45cba53c89c30285b50318532cf0f2c5ad6cfa
+  - name: https://github.com/ansible-collections/ansible.netcommon.git
+    type: git
+    version: d2c5fd091888e4679794c68d325daa1449f7efac
+  - name: https://github.com/ansible-collections/ansible.utils.git
+    type: git
+    version: e213ad9a3c869068e32a602f20ae2454bbae5ff2

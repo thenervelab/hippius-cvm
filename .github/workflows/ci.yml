@@ -148,7 +148,8 @@ jobs:
           python3 tests/test_launch_preflight.py
           python3 -m venv /tmp/ansible-venv
           /tmp/ansible-venv/bin/pip install -q 'ansible-core>=2.16,<2.22'
-          /tmp/ansible-venv/bin/ansible-galaxy collection install -r requirements.yml
+          ANSIBLE_GALAXY_SERVER_LIST="" /tmp/ansible-venv/bin/ansible-galaxy collection install --no-deps -r requirements.yml
+          /tmp/ansible-venv/bin/ansible-playbook -i inventory.yml playbooks/05-k3s-install.yml --syntax-check
           /tmp/ansible-venv/bin/ansible-playbook -i inventory.yml playbooks/06-miner-bootstrap.yml --syntax-check
           /tmp/ansible-venv/bin/ansible-playbook -i localhost, -c local tests/preflight_wiring.yml
           /tmp/ansible-venv/bin/ansible-playbook -i localhost, -c local tests/registration_output_wiring.yml
@@ -169,7 +170,7 @@ jobs:
       - name: miner-agent auto-update
         run: |
           sudo apt-get install -y -q shellcheck
-          shellcheck -S warning deploy/ansible/playbooks/miner-tasks/files/hippius-miner-update.sh deploy/ansible/playbooks/miner-tasks/files/launch-preflight-probe.sh scripts/dev/miner-update-test.sh scripts/release/build-miner-agent.sh
+          shellcheck -S warning deploy/ansible/playbooks/miner-tasks/files/hippius-miner-update.sh deploy/ansible/playbooks/miner-tasks/files/launch-preflight-probe.sh scripts/dev/miner-update-test.sh scripts/dev/host-cve-firewall-netns-test.sh scripts/release/build-miner-agent.sh
           bash scripts/dev/miner-update-test.sh
       # Multi-OS bake dispatch: shellcheck the bake script + diff the
       # per-distro `--print-plan` decisions against the committed golden
@@ -619,7 +620,7 @@ jobs:
       - name: Install nft
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nftables
+          sudo apt-get install -y --no-install-recommends nftables iproute2 python3 ethtool
           nft --version
       - name: Load each golden ruleset twice in a scratch netns
         run: |
@@ -633,6 +634,8 @@ jobs:
               nft -s -t list table bridge hippius_guest_br
             ' sh "$f"
           done
+      - name: Host CVE guard firewall, BunkerBuster IPv6 frag + ConfusedTCP ICMPv4 (netns)
+        run: sudo bash scripts/dev/host-cve-firewall-netns-test.sh
 
   # The agent's storage checks under the agent unit's REAL sandbox
   # (PrivateDevices, ProtectSystem=strict, … via systemd-run): the unit

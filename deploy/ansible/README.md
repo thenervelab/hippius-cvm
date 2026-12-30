@@ -21,8 +21,8 @@ in-cluster (addons, applications, secrets).
 ```sh
 # Prereqs:
 #   - Ansible 2.16+ installed locally
-#   - Required collections (one-time):
-ansible-galaxy install -r requirements.yml
+#   - Required collections (one-time, pinned to immutable GitHub commit SHAs with zero galaxy.ansible.com contact):
+ANSIBLE_GALAXY_SERVER_LIST="" ansible-galaxy collection install --no-deps -r requirements.yml
 
 #   - Host reachable via SSH (public IP for first run, NetBird IP once joined)
 #   - Host reachable over the private L2 segment your cc_nodes share

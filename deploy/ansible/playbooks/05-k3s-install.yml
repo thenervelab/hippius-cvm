@@ -12,6 +12,9 @@
   gather_facts: true
   become: true
   tasks:
+    - name: Install and load early-boot host Netfilter CVE guard (CVE-2026-157642, CVE-2026-157840)
+      ansible.builtin.import_tasks: miner-tasks/host-cve-fw.yml
+
     # TODO(PR-K-followup): install-flag drift detection. We currently
     # only re-run the installer when the binary's version differs from
     # `versions.k3s`. If `k3s_install_args` change (e.g. swap CNI, enable
@@ -88,6 +91,7 @@
       ansible.builtin.slurp:
         src: /etc/rancher/k3s/k3s.yaml
       register: kubeconfig_slurp
+      no_log: true
 
     - name: Write kubeconfig to operator workstation (server URL rewritten)
       ansible.builtin.copy:
@@ -102,3 +106,5 @@
         mode: "0600"
       become: false
       delegate_to: localhost
+      no_log: true
+      diff: false
