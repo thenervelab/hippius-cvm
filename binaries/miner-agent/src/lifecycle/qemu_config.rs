@@ -435,6 +435,7 @@ impl QemuConfig {
              <console type='pty'>\n      \
              <target type='serial' port='0'/>\n    \
              </console>\n    \
+             <controller type='usb' model='none'/>\n    \
              <memballoon model='none'/>\n    \
              <vsock model='virtio'>\n      \
              <cid auto='no' address='{cid}'/>\n    \
@@ -485,11 +486,16 @@ impl QemuConfig {
     ///   only separates isolated ports from each other: a domain launched
     ///   before this keeps a plain port (and no filter) until it is
     ///   relaunched, and can still reach these at L2.
+    /// - `<driver name='qemu'/>` forces QEMU's userspace TAP backend
+    ///   (`vhost=off`, no `/dev/vhost-net` fd) on every guest NIC to
+    ///   mitigate `CVE-2026-137688` without altering guest PCI topology or
+    ///   SEV-SNP/TDX launch measurements.
     fn interface_xml(&self) -> String {
         let Some(net) = &self.net else {
             return "<interface type='network'>\n      \
                     <source network='default'/>\n      \
-                    <model type='virtio'/>\n    \
+                    <model type='virtio'/>\n      \
+                    <driver name='qemu'/>\n    \
                     </interface>\n    "
                 .to_string();
         };
@@ -543,6 +549,7 @@ impl QemuConfig {
              <source network='{network_name}'/>\n      \
              <target dev='{tap_prefix}{cid}'/>\n      \
              <model type='virtio'/>\n      \
+             <driver name='qemu'/>\n      \
              {bandwidth}\
              {isolated}\
              <filterref filter='clean-traffic'>\n        \
@@ -1092,5 +1099,45 @@ mod tests {
             cfg.validate(),
             Err(MinerAgentError::LaunchInput("state-disk-path"))
         ));
+    }
+
+    #[test]
+    fn xml_disables_usb_and_omits_emulated_graphics_video_ccid_gpu_scsi() {
+        // HostFall (CVE-2026-18204) defense-in-depth: Libvirt attaches an
+        // implicit emulated USB controller unless `<controller type='usb'
+        // model='none'/>` is explicitly declared in `<devices>`. Verify both
+        // legacy LUKS (single-disk and with vde data disk) and golden
+        // dm-verity domain XML outputs disable USB and never emit graphics,
+        // video, usb-ccid, virtio-gpu, or virtio-scsi devices.
+        let mut luks_single = fixture();
+        luks_single.data_disk_path = None;
+        luks_single.data_disk_size_gb = 0;
+
+        for (label, cfg) in [
+            ("luks-single-disk", luks_single),
+            ("luks-with-data-disk", fixture()),
+            ("golden-verity", golden_fixture()),
+        ] {
+            assert!(cfg.validate().is_ok(), "{label} must validate");
+            let xml = cfg.to_libvirt_xml();
+            assert!(
+                xml.contains(
+                    "    <controller type='usb' model='none'/>\n    <memballoon model='none'/>"
+                ),
+                "{label}: missing <controller type='usb' model='none'/> before memballoon: {xml}"
+            );
+            for forbidden in [
+                "<graphics",
+                "<video",
+                "usb-ccid",
+                "virtio-gpu",
+                "virtio-scsi",
+            ] {
+                assert!(
+                    !xml.contains(forbidden),
+                    "{label}: unexpected {forbidden} in domain XML: {xml}"
+                );
+            }
+        }
     }
 }

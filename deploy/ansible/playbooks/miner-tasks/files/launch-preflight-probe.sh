@@ -497,6 +497,7 @@ $(disk_xml "$data_disk" vde writeback)
     <interface type='network'>
       <source network='default'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
       <port isolated='yes'/>
       <filterref filter='clean-traffic'>
         <parameter name='CTRL_IP_LEARNING' value='dhcp'/>

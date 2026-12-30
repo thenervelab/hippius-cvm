@@ -96,6 +96,7 @@ const EXPECTED_XML: &str = "\
     <interface type='network'>
       <source network='default'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
     </interface>
     <serial type='pty'>
       <target type='isa-serial' port='0'/>
@@ -103,6 +104,7 @@ const EXPECTED_XML: &str = "\
     <console type='pty'>
       <target type='serial' port='0'/>
     </console>
+    <controller type='usb' model='none'/>
     <memballoon model='none'/>
     <vsock model='virtio'>
       <cid auto='no' address='5'/>
@@ -184,6 +186,7 @@ const EXPECTED_NET_INTERFACE: &str = "\
       <source network='default'/>
       <target dev='hvt5'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
       <bandwidth>
         <inbound average='30517' peak='30517' burst='305'/>
         <outbound average='30517' peak='30517' burst='305'/>
@@ -200,6 +203,7 @@ const LEGACY_INTERFACE: &str = "\
     <interface type='network'>
       <source network='default'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
     </interface>
 ";
 
@@ -226,6 +230,7 @@ const EXPECTED_SANDBOX_INTERFACE: &str = "\
       <source network='hippius-sandbox'/>
       <target dev='hvs5'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
       <bandwidth>
         <inbound average='6103' peak='6103' burst='64'/>
         <outbound average='6103' peak='6103' burst='64'/>
@@ -276,6 +281,7 @@ const EXPECTED_RESERVED_INTERFACE: &str = "\
       <source network='default'/>
       <target dev='hvt5'/>
       <model type='virtio'/>
+      <driver name='qemu'/>
       <bandwidth>
         <inbound average='30517' peak='30517' burst='305'/>
         <outbound average='30517' peak='30517' burst='305'/>
@@ -503,4 +509,92 @@ fn golden_vda_starting_with_qcow2_magic_still_renders_raw_and_every_disk_has_bac
     let legacy_xml = legacy_with_vde.to_libvirt_xml();
     assert_eq!(legacy_xml.matches("<disk ").count(), 7);
     assert_eq!(legacy_xml.matches("<backingStore/>").count(), 7);
+}
+
+#[test]
+fn domain_xml_disables_usb_and_omits_graphics_video_ccid_gpu_scsi() {
+    let mut golden = kat_config();
+    golden.golden = true;
+    golden.luks_disk_path = PathBuf::from("/var/lib/hippius-miner/overlay/kat-cvm.img");
+
+    for (mode, cfg) in [
+        ("luks-single-disk", kat_config()),
+        ("golden-verity", golden),
+    ] {
+        assert!(cfg.validate().is_ok(), "{mode}");
+        let xml = cfg.to_libvirt_xml();
+        assert!(
+            xml.contains(
+                "    <controller type='usb' model='none'/>\n    <memballoon model='none'/>"
+            ),
+            "{mode}: expected USB controller disabled before memballoon: {xml}"
+        );
+        for forbidden in [
+            "<graphics",
+            "<video",
+            "usb-ccid",
+            "virtio-gpu",
+            "virtio-scsi",
+        ] {
+            assert!(
+                !xml.contains(forbidden),
+                "{mode}: forbidden device {forbidden} present in XML: {xml}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_interface_disables_vhost_net_cve_2026_137688() {
+    let mut tenant_net = kat_config();
+    tenant_net.net = Some(NetSpec {
+        cap_mbps: Some(250),
+        isolate: true,
+        sandbox_bridge: false,
+    });
+
+    let mut sandbox_net = kat_config();
+    sandbox_net.net = Some(NetSpec {
+        cap_mbps: Some(50),
+        isolate: true,
+        sandbox_bridge: true,
+    });
+
+    let mut reserved_net = kat_config();
+    reserved_net.net = Some(NetSpec {
+        cap_mbps: Some(250),
+        isolate: true,
+        sandbox_bridge: false,
+    });
+    reserved_net.dhcp = Some(reservation());
+
+    for (label, cfg) in [
+        ("legacy-none", kat_config()),
+        ("tenant-net", tenant_net),
+        ("sandbox-net", sandbox_net),
+        ("dhcp-reserved-net", reserved_net),
+    ] {
+        assert!(cfg.validate().is_ok(), "{label}");
+        let xml = cfg.to_libvirt_xml();
+        assert_eq!(
+            xml.matches("<interface type='network'>").count(),
+            1,
+            "{label}"
+        );
+        let iface = xml
+            .split("<interface type='network'>")
+            .nth(1)
+            .unwrap()
+            .split("</interface>")
+            .next()
+            .unwrap();
+        assert!(
+            iface.contains("<model type='virtio'/>\n      <driver name='qemu'/>"),
+            "{label}: missing <driver name='qemu'/> in <interface>: {iface}"
+        );
+        assert!(
+            !xml.contains("<driver name='vhost'"),
+            "{label}: forbidden vhost driver in domain XML: {xml}"
+        );
+    }
 }
